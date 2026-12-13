@@ -934,6 +934,9 @@ pub struct AppWindow {
     /// to shared.json `web.favicons`) and its decoded image (cache).
     web_favicon_data: HashMap<String, String>,
     web_favicon_img: HashMap<String, Arc<gpui::Image>>,
+    /// Local dev servers detected by the background scan, shown on the browser
+    /// start page (filtered to the active Space's folder at render time).
+    web_servers: Vec<crate::web_servers::DetectedServer>,
     /// Whether the background web-activity poll loop is running.
     web_poll: bool,
     /// Monotonic counter for unique new-tab ids.
@@ -994,6 +997,7 @@ impl AppWindow {
             web_addr_bounds: Rc::new(RefCell::new(HashMap::new())),
             web_favicon_data: HashMap::new(),
             web_favicon_img: HashMap::new(),
+            web_servers: Vec::new(),
             web_poll: false,
             web_tab_seq: 0,
             restarting_mods: false,
@@ -1144,6 +1148,34 @@ impl AppWindow {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(400)).await;
+            }
+        }));
+        // Detect local dev servers for the browser start page. `lsof` is
+        // blocking, so run it on a background thread and only while a start
+        // page for a local Space is actually on screen.
+        w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let want = this
+                    .update(cx, |this, _| this.web_wants_server_scan())
+                    .unwrap_or(false);
+                if want {
+                    let servers = cx
+                        .background_executor()
+                        .spawn(async { crate::web_servers::scan() })
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.web_servers != servers {
+                                this.web_servers = servers;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_secs(5)).await;
             }
         }));
         if let Some(events) = w.file_events.clone() {
@@ -4176,6 +4208,41 @@ impl AppWindow {
         }
     }
 
+    /// Whether the background dev-server scan should run: the active Space is on
+    /// this machine, and some web tab is currently on its start page (no URL),
+    /// so the result would actually be shown.
+    fn web_wants_server_scan(&self) -> bool {
+        if self.model.active_space().is_none_or(|s| s.machine.is_some()) {
+            return false;
+        }
+        let urls = self.web_urls.borrow();
+        self.web_active
+            .values()
+            .any(|tab| urls.get(tab).map(|u| u.trim().is_empty()).unwrap_or(true))
+    }
+
+    /// Detected dev servers whose process runs inside the active Space's folder.
+    fn web_space_servers(&self) -> Vec<crate::web_servers::DetectedServer> {
+        let Some(space) = self.model.active_space() else {
+            return Vec::new();
+        };
+        // Scope by the Space's live folder (what the sidebar names it by), not
+        // the static `folder` field, which stays at the home default.
+        let space_folder = self.model.space_folder(space);
+        if space.machine.is_some() || space_folder.is_empty() {
+            return Vec::new();
+        }
+        let folder = std::path::Path::new(&space_folder);
+        let mut servers: Vec<_> = self
+            .web_servers
+            .iter()
+            .filter(|s| s.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(folder)))
+            .cloned()
+            .collect();
+        servers.sort_by_key(|s| s.port);
+        servers
+    }
+
     /// Restore the saved browser session once the layout (with its tab ids) is
     /// loaded: for each remembered per-tab browser whose center tab still exists,
     /// recreate its web tabs and URLs so the WebViews reload lazily when shown.
@@ -7148,6 +7215,77 @@ impl AppWindow {
     }
 
     /// The find-in-page bar (below the toolbar) for tab `id`, when open.
+    /// The browser start page's "THIS SPACE" section: cards for local dev
+    /// servers running inside the active Space's folder. Clicking one opens it
+    /// in the current tab.
+    fn render_web_start_servers(
+        &self,
+        servers: Vec<crate::web_servers::DetectedServer>,
+        id: &str,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        use settings::z;
+        // Use Herdr's own Space label (e.g. "~" for home, matching the sidebar)
+        // rather than inventing one from the folder's last path component.
+        let space_name = self
+            .model
+            .active_space()
+            .map(|s| self.model.space_name(s, &home()));
+        let header = match space_name.as_deref().filter(|n| !n.is_empty()) {
+            Some(name) => format!("This space · {name}"),
+            None => "This space".to_string(),
+        };
+        let cards = servers.into_iter().map(|server| {
+            let tab = id.to_string();
+            let url = server.url();
+            div()
+                .id(SharedString::from(format!("web-srv-{id}-{}", server.port)))
+                .flex().items_center().gap(z(12.0))
+                .h(z(54.0)).px(z(12.0))
+                .rounded(z(10.0)).bg(c("raised"))
+                .border_1().border_color(c("border"))
+                .cursor_pointer()
+                .hover(|s| s.border_color(c("accent")))
+                .child(
+                    div().flex_none().size(z(34.0)).flex().items_center().justify_center()
+                        .rounded(z(8.0)).bg(c("background"))
+                        .child(gpui::svg().path("icons/globe.svg").size(z(16.0)).text_color(c("muted"))),
+                )
+                .child(
+                    div().flex_1().min_w_0().flex().flex_col().gap(z(2.0))
+                        .child(
+                            div().truncate().text_size(z(13.0)).text_color(c("foreground"))
+                                .child(server.address()),
+                        )
+                        .child(
+                            div().flex().items_center().gap(z(6.0))
+                                .child(div().flex_none().size(z(6.0)).rounded_full().bg(c("ansi2")))
+                                .child(
+                                    div().min_w_0().truncate().text_size(z(12.0)).text_color(c("muted"))
+                                        .child(server.process.clone()),
+                                ),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run("web.go", json!({ "id": tab, "url": url }), window, cx);
+                }))
+        });
+        div()
+            .flex_1().min_h_0().flex().flex_col().items_center().overflow_hidden()
+            .child(
+                div()
+                    .w_full().max_w(z(560.0))
+                    .flex().flex_col().gap(z(8.0))
+                    .px(z(24.0)).pt(z(40.0)).pb(z(24.0))
+                    .child(
+                        div().px(z(4.0)).pb(z(4.0))
+                            .text_size(z(11.5)).font_weight(FontWeight::MEDIUM)
+                            .text_color(c("muted")).child(header),
+                    )
+                    .children(cards),
+            )
+    }
+
     fn render_web_find_bar(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
         use settings::z;
         if self.web_find_open.as_deref() != Some(id) {
@@ -7620,17 +7758,22 @@ impl AppWindow {
                         }
                     }
                 } else {
-                    div()
-                        .flex_1().flex().flex_col().items_center().justify_center()
-                        .gap(z(8.0)).px(z(24.0))
-                        .child(
-                            gpui::svg().path("icons/globe.svg")
-                                .size(z(22.0)).text_color(c("dim")),
-                        )
-                        .child(
-                            div().text_size(z(12.5)).text_color(c("dim"))
-                                .child("Enter an address in the bar above"),
-                        )
+                    let servers = self.web_space_servers();
+                    if servers.is_empty() {
+                        div()
+                            .flex_1().flex().flex_col().items_center().justify_center()
+                            .gap(z(8.0)).px(z(24.0))
+                            .child(
+                                gpui::svg().path("icons/globe.svg")
+                                    .size(z(22.0)).text_color(c("dim")),
+                            )
+                            .child(
+                                div().text_size(z(12.5)).text_color(c("dim"))
+                                    .child("Enter an address in the bar above"),
+                            )
+                    } else {
+                        self.render_web_start_servers(servers, &id, cx)
+                    }
                 };
 
                 // The find-in-page bar (below the toolbar) when open for this tab.
