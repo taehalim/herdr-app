@@ -7176,12 +7176,16 @@ impl AppWindow {
             div().flex_none().px(z(4.0)).text_size(z(12.0)).text_color(c("dim")).child(format!("{cur}/{total}"))
         });
         let fclose = id.to_string();
+        // Same height as the other chrome rows; no border (the chrome wrapper
+        // draws the single divider between the whole chrome block and the page).
         Some(div().flex_none().h(z(38.0)).w_full().min_w_0()
             .flex().items_center().gap(z(6.0)).px(z(10.0))
-            .border_b_1().border_color(c("border")).bg(c("background"))
+            .bg(c("background"))
             .child(
-                div().flex_1().min_w_0().h(z(26.0)).px(z(10.0)).flex().items_center()
-                    .rounded(z(7.0)).bg(c("raised")).border_1().border_color(c("border"))
+                // Match the address bar's input: same radius, height, and hover accent.
+                div().flex_1().min_w_0().h(z(28.0)).px(z(10.0)).flex().items_center()
+                    .rounded(z(8.0)).bg(c("raised")).border_1().border_color(c("border"))
+                    .hover(|s| s.border_color(c("accent")))
                     .text_size(z(13.0)).child(inner),
             )
             .children(count_label)
@@ -7306,7 +7310,7 @@ impl AppWindow {
                         .opacity(0.0).group_hover(addr_group.clone(), |s| s.opacity(1.0))
                         .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                         .tooltip(|_w, cx| cx.new(|_| TextTooltip("Open in external browser".into())).into())
-                        .child("↗")
+                        .child(gpui::svg().path("mods/workspace-chrome/external.svg").size(z(13.0)).flex_none().text_color(c("muted")))
                         .on_click(cx.listener(move |_this, _, _w, _cx| {
                             crate::links::open(&crate::links::Target::Url(ext_url.clone()));
                         }))
@@ -7410,7 +7414,8 @@ impl AppWindow {
                     .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
                     .tooltip(|_w, cx| cx.new(|_| TextTooltip("More".into())).into())
                     .child(more_probe)
-                    .child("⋯")
+                    .child(gpui::svg().path("mods/workspace-chrome/more.svg").size(z(16.0)).flex_none()
+                        .text_color(if more_open { c("foreground") } else { c("muted") }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // Toggle: close if open; if a click-outside just closed it on
                         // this same mouse-down, leave it closed instead of reopening.
@@ -7540,8 +7545,10 @@ impl AppWindow {
                 // px14, the "Browser" title and the tabs vertically centered in one row
                 // (so their text lines up with each other and with the sibling panels'
                 // titles). The tabs don't reach the panel's top edge.
+                // Chrome rows share one height so they read as a consistent stack.
+                let chrome_h = z(38.0);
                 let header = div()
-                    .flex_none().h(z(32.0)).w_full().min_w_0().overflow_hidden()
+                    .flex_none().h(chrome_h).w_full().min_w_0().overflow_hidden()
                     .bg(c("background"))
                     .flex().flex_row().items_center().gap(z(8.0))
                     .px(z(14.0))
@@ -7549,10 +7556,9 @@ impl AppWindow {
                     .child(row_area)
                     .child(new_btn);
                 let toolbar = div()
-                    .flex_none().h(z(40.0)).min_w_0()
+                    .flex_none().h(chrome_h).min_w_0()
                     .flex().items_center().gap(z(2.0))
                     .px(z(8.0))
-                    .border_b_1().border_color(c("border"))
                     .child(nav_button("mods/workspace-chrome/arrow-left.svg", format!("{id}-back"), NavAct::Back, can_back, 16.0))
                     .child(nav_button("mods/workspace-chrome/arrow-right.svg", format!("{id}-fwd"), NavAct::Forward, can_forward, 16.0))
                     // While loading, the reload button becomes a stop (×) button.
@@ -7722,10 +7728,17 @@ impl AppWindow {
                         }
                     }))
                     .flex().flex_col()
-                    .child(header)
-                    .child(toolbar)
+                    // The chrome rows (header + toolbar + find bar) read as one block
+                    // with a single divider at its bottom; the load-progress bar sits
+                    // directly above the page.
+                    .child(
+                        div().flex_none().flex().flex_col()
+                            .border_b_1().border_color(c("border"))
+                            .child(header)
+                            .child(toolbar)
+                            .children(find_bar),
+                    )
                     .children(progress_bar)
-                    .children(find_bar)
                     .child(body)
                     .into_any_element()
             }
