@@ -6877,7 +6877,7 @@ impl AppWindow {
                         div().id("webtab-menu-list")
                             .flex().flex_col().w(z(260.0)).max_h(z(310.0)).overflow_y_scroll()
                             .bg(c("popover")).border_1().border_color(c("border"))
-                            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.8))
+                            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.5))
                             // Any click outside the menu closes it.
                             .on_mouse_down_out(cx.listener(|this, _, _w, cx| {
                                 this.web_tab_menu = None;
@@ -6952,7 +6952,7 @@ impl AppWindow {
         let menu = div().id(SharedString::from(format!("webmore-menu-{id}")))
             .flex().flex_col().min_w(z(224.0)).max_h(z(440.0)).overflow_y_scroll()
             .bg(c("popover")).border_1().border_color(c("border"))
-            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.8))
+            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.5))
             .on_mouse_down_out(cx.listener(move |this, _, _w, cx| { this.web_more_menu = None; this.web_menu_dismiss_at = Some(std::time::Instant::now()); cx.notify(); }))
             .child(mk("find", "Find in page").on_click(cx.listener(move |this, _, w, cx| {
                 this.web_more_menu = None; this.open_web_find(&fid, w, cx);
@@ -7059,7 +7059,7 @@ impl AppWindow {
         let panel = div().id(SharedString::from(format!("weballow-menu-{id}")))
             .flex().flex_col().min_w(z(248.0)).max_w(z(320.0)).max_h(z(420.0)).overflow_y_scroll()
             .bg(c("popover")).border_1().border_color(c("border"))
-            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.8))
+            .rounded(z(10.0)).shadow_lg().p(z(5.0)).text_size(z(12.5))
             .on_mouse_down_out(cx.listener(|this, _, _w, cx| { this.web_allow_open = None; cx.notify(); }))
             .child(header)
             .children(empty)
@@ -7103,7 +7103,7 @@ impl AppWindow {
                 .child(icon_el)
                 // Title first (prominent), then a dim "— url"; url-only when no title.
                 .when(has_title, |d| d.child(
-                    div().flex_none().max_w(gpui::relative(0.5)).truncate().text_size(z(12.8)).text_color(c("foreground")).child(title),
+                    div().flex_none().max_w(gpui::relative(0.5)).truncate().text_size(z(12.5)).text_color(c("foreground")).child(title),
                 ))
                 .when(has_title, |d| d.child(div().flex_none().text_size(z(12.0)).text_color(c("dim")).child("—")))
                 .child(div().flex_1().min_w_0().truncate().text_size(z(12.0)).text_color(c("dim")).child(display))
@@ -7123,7 +7123,7 @@ impl AppWindow {
                 .flex().items_center().gap(z(9.0)).h(z(32.0)).px(z(10.0)).min_w_0()
                 .rounded(z(7.0)).cursor_pointer().hover(|s| s.bg(c("hover")))
                 .child(gpui::svg().path("mods/workspace-chrome/search.svg").size(z(14.0)).flex_none().text_color(c("muted")))
-                .child(div().flex_1().min_w_0().truncate().text_size(z(12.8)).text_color(c("foreground")).child(self.web_sugg_query.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_size(z(12.5)).text_color(c("foreground")).child(self.web_sugg_query.clone()))
                 .child(div().flex_none().text_size(z(12.0)).text_color(c("dim")).child("Search the web"))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.web_sugg_open = None;
@@ -7409,7 +7409,7 @@ impl AppWindow {
                     .id(SharedString::from(format!("web-{id}-more")))
                     .relative()
                     .size(z(24.0)).flex_none().flex().items_center().justify_center()
-                    .rounded_md().cursor_pointer().text_size(z(16.0))
+                    .rounded_md().cursor_pointer()
                     .text_color(if more_open { c("foreground") } else { c("muted") })
                     .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                     .tooltip(|_w, cx| cx.new(|_| TextTooltip("More".into())).into())
