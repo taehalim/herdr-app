@@ -7162,7 +7162,7 @@ impl AppWindow {
             div().id(SharedString::from(format!("webfind-{id}-{key}")))
                 .size(z(24.0)).flex_none().flex().items_center().justify_center()
                 .rounded_md().cursor_pointer().text_color(c("muted"))
-                .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                 .child(gpui::svg().path(icon).size(z(14.0)).text_color(c("muted")))
                 .on_click(cx.listener(move |this, _, _w, cx| {
                     let q = this.web_find_inputs.get(&fid).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
@@ -7195,7 +7195,7 @@ impl AppWindow {
                 div().id(SharedString::from(format!("webfind-{id}-close")))
                     .size(z(24.0)).flex_none().flex().items_center().justify_center()
                     .rounded_md().cursor_pointer().text_color(c("muted"))
-                    .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                    .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                     .child(gpui::svg().path("mods/workspace-chrome/x.svg").size(z(13.0)).text_color(c("muted")))
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         #[cfg(target_os = "macos")]
@@ -7282,7 +7282,7 @@ impl AppWindow {
                         .rounded_md();
                     if enabled {
                         base.text_color(c("muted")).cursor_pointer()
-                            .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                            .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                             .child(glyph)
                             .on_click(cx.listener(move |this, _, _w, cx| this.web_nav(&pane_id, act, cx)))
                     } else {
@@ -7379,9 +7379,9 @@ impl AppWindow {
                     .id(SharedString::from(format!("web-{id}-point")))
                     .size(z(24.0)).flex_none().flex().items_center().justify_center()
                     .rounded_md().cursor_pointer().text_color(point_ink)
-                    .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                    .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                     .tooltip(|_w, cx| cx.new(|_| TextTooltip("Point at items to ask about or change".into())).into())
-                    .child(gpui::svg().path("mods/workspace-chrome/pointer.svg").size(z(15.0)).text_color(point_ink))
+                    .child(gpui::svg().path("mods/workspace-chrome/pointer.svg").size(z(16.0)).text_color(point_ink))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let now = !this.web_point.contains(&point_pane);
                         if now { this.web_point.insert(point_pane.clone()); } else { this.web_point.remove(&point_pane); }
@@ -7411,7 +7411,7 @@ impl AppWindow {
                     .size(z(24.0)).flex_none().flex().items_center().justify_center()
                     .rounded_md().cursor_pointer().text_size(z(16.0))
                     .text_color(if more_open { c("foreground") } else { c("muted") })
-                    .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                    .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                     .tooltip(|_w, cx| cx.new(|_| TextTooltip("More".into())).into())
                     .child(more_probe)
                     .child(gpui::svg().path("mods/workspace-chrome/more.svg").size(z(16.0)).flex_none()
@@ -7494,7 +7494,7 @@ impl AppWindow {
                     .rounded(z(6.0)).cursor_pointer().text_color(c("muted"))
                     .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                     .tooltip(|_w, cx| cx.new(|_| TextTooltip("New tab".into())).into())
-                    .child(gpui::svg().path("mods/workspace-chrome/plus.svg").size(z(15.0)).text_color(c("muted")))
+                    .child(gpui::svg().path("mods/workspace-chrome/plus.svg").size(z(16.0)).text_color(c("muted")))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.run("web.tab.new", json!({ "pane": new_pane }), w, cx)
                     }));
@@ -7563,9 +7563,9 @@ impl AppWindow {
                     .child(nav_button("mods/workspace-chrome/arrow-right.svg", format!("{id}-fwd"), NavAct::Forward, can_forward, 16.0))
                     // While loading, the reload button becomes a stop (×) button.
                     .child(if nav_loading {
-                        nav_button("mods/workspace-chrome/x.svg", format!("{id}-stop"), NavAct::Stop, true, 15.0)
+                        nav_button("mods/workspace-chrome/x.svg", format!("{id}-stop"), NavAct::Stop, true, 16.0)
                     } else {
-                        nav_button("mods/workspace-chrome/rotate-cw.svg", format!("{id}-reload"), NavAct::Reload, has_page, 15.0)
+                        nav_button("mods/workspace-chrome/rotate-cw.svg", format!("{id}-reload"), NavAct::Reload, has_page, 16.0)
                     })
                     .child(addr)
                     .child(point_btn)
