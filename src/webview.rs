@@ -10,6 +10,7 @@
 //! Written against objc2 0.6 / objc2-app-kit 0.3 / objc2-web-kit 0.3.
 //! Everything here must run on the main thread.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -160,6 +161,9 @@ struct NavDelegateIvars {
     /// A URL a page asked to open in a new window/tab (`target=_blank`, `window.open`),
     /// drained by the window to open a new browser tab.
     new_window: PointMsg,
+    /// Whether the "point" picker is active: re-injected after each navigation so
+    /// the picker survives redirects and refreshes while it's on.
+    point_on: Rc<Cell<bool>>,
 }
 
 define_class!(
@@ -207,6 +211,9 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             unsafe { web_view.evaluateJavaScript_completionHandler(&NSString::from_str(FAVICON_JS), None) };
+            if self.ivars().point_on.get() {
+                unsafe { web_view.evaluateJavaScript_completionHandler(&NSString::from_str(POINT_ON_JS), None) };
+            }
         }
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
         fn decide_response(&self, _web_view: &WKWebView, response: &WKNavigationResponse, handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
@@ -316,7 +323,7 @@ define_class!(
 );
 
 impl NavDelegate {
-    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, download_msg: PointMsg, new_window: PointMsg) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, download_msg: PointMsg, new_window: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavDelegateIvars {
             last_load,
             error_for,
@@ -324,6 +331,7 @@ impl NavDelegate {
             download_dest: RefCell::new(None),
             download_msg,
             new_window,
+            point_on,
         });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -467,19 +475,31 @@ if(window.__herdrPick)return;
 var box=document.createElement('div');
 box.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #4f8cff;background:rgba(79,140,255,0.14);border-radius:3px;display:none';
 (document.body||document.documentElement).appendChild(box);
-var cur=null;
-function mv(e){var el=document.elementFromPoint(e.clientX,e.clientY);if(!el||el===box){box.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';}
+var cur=null,lx=0,ly=0;
+function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box){box.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';}
+function mv(e){lx=e.clientX;ly=e.clientY;at(lx,ly);}
+// Scrolling moves elements under a stationary cursor: re-hit-test at the last
+// pointer so the outline tracks what's actually there, not a stale rect.
+function scl(){at(lx,ly);}
 function sel(el){if(!el||el===document.body)return 'body';if(el.id)return '#'+el.id;var n=el.tagName.toLowerCase();if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
 function styles(el){try{var cs=getComputedStyle(el);var props=['display','position','width','height','margin','padding','color','background-color','font-size','font-weight','line-height','border','border-radius','box-shadow','flex','gap','align-items','justify-content','text-align','opacity','z-index','overflow'];var out=[];for(var i=0;i<props.length;i++){var v=cs.getPropertyValue(props[i]);if(v&&v!=='none'&&v!=='normal'&&v!=='auto'&&v!=='0px'&&v!=='rgba(0, 0, 0, 0)')out.push(props[i]+': '+v);}return out.join('; ');}catch(_){return '';}}
-function clk(e){e.preventDefault();e.stopPropagation();var el=cur||e.target;var info={url:location.href,title:document.title,tag:el.tagName.toLowerCase(),selector:sel(el),text:(el.innerText||el.textContent||'').trim().slice(0,600),html:(el.outerHTML||'').slice(0,2000),css:styles(el)};try{window.webkit.messageHandlers.herdrPoint.postMessage(JSON.stringify(info));}catch(_){}
+function stop(e){e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();}
+function clk(e){stop(e);var el=cur||e.target;var info={url:location.href,title:document.title,tag:el.tagName.toLowerCase(),selector:sel(el),text:(el.innerText||el.textContent||'').trim().slice(0,600),html:(el.outerHTML||'').slice(0,2000),css:styles(el)};try{window.webkit.messageHandlers.herdrPoint.postMessage(JSON.stringify(info));}catch(_){}
 if(window.__herdrPickOff)window.__herdrPickOff();}
-function esc(e){if(e.key==='Escape'){e.preventDefault();e.stopPropagation();try{window.webkit.messageHandlers.herdrPoint.postMessage('__cancel__');}catch(_){}if(window.__herdrPickOff)window.__herdrPickOff();}}
-window.__herdrPick={mv:mv,clk:clk,esc:esc,box:box};
-window.__herdrPickOff=function(){var p=window.__herdrPick;if(!p)return;document.removeEventListener('mousemove',p.mv,true);document.removeEventListener('click',p.clk,true);document.removeEventListener('keydown',p.esc,true);if(p.box&&p.box.parentNode)p.box.parentNode.removeChild(p.box);window.__herdrPick=null;document.documentElement.style.cursor='';};
-document.addEventListener('mousemove',mv,true);
-document.addEventListener('click',clk,true);
-document.addEventListener('keydown',esc,true);
-document.documentElement.style.cursor='crosshair';
+function esc(e){if(e.key==='Escape'){stop(e);try{window.webkit.messageHandlers.herdrPoint.postMessage('__cancel__');}catch(_){}if(window.__herdrPickOff)window.__herdrPickOff();}}
+// Clickable components often navigate on mousedown/pointerdown, which fire
+// before click: swallow every pointer/mouse event in the capture phase so the
+// page's own handlers never run. We still capture the element on click.
+var ls=[['mousemove',mv],['scroll',scl],['click',clk],['keydown',esc]];
+var swallow=['mousedown','mouseup','pointerdown','pointerup','auxclick','dblclick','contextmenu'];
+for(var i=0;i<swallow.length;i++)ls.push([swallow[i],stop]);
+// A stylesheet beats per-element cursor rules: buttons/links keep their
+// pointer cursor otherwise, so hovering one would switch away from crosshair.
+var sty=document.createElement('style');sty.textContent='*{cursor:crosshair!important}';
+(document.head||document.documentElement).appendChild(sty);
+window.__herdrPick={ls:ls,box:box,sty:sty};
+window.__herdrPickOff=function(){var p=window.__herdrPick;if(!p)return;for(var i=0;i<p.ls.length;i++)document.removeEventListener(p.ls[i][0],p.ls[i][1],true);if(p.box&&p.box.parentNode)p.box.parentNode.removeChild(p.box);if(p.sty&&p.sty.parentNode)p.sty.parentNode.removeChild(p.sty);window.__herdrPick=null;};
+for(var j=0;j<ls.length;j++)document.addEventListener(ls[j][0],ls[j][1],true);
 })();"#;
 
 const POINT_OFF_JS: &str = "if(window.__herdrPickOff)window.__herdrPickOff();";
@@ -584,6 +604,9 @@ pub struct WebView {
     download_msg: PointMsg,
     /// A URL a page asked to open in a new window/tab, drained by the window.
     new_window_msg: PointMsg,
+    /// Whether the "point" picker is active; shared with the delegate so it re-injects
+    /// the picker after each navigation.
+    point_on: Rc<Cell<bool>>,
     /// Kept alive so the web view's weak navigation-delegate reference stays valid.
     _nav_delegate: Retained<NavDelegate>,
     /// Kept alive so the user-content controller's script-message handler stays valid.
@@ -657,8 +680,9 @@ impl WebView {
         let pending_error: PendingError = Rc::new(RefCell::new(None));
         let download_msg: PointMsg = Rc::new(RefCell::new(None));
         let new_window_msg: PointMsg = Rc::new(RefCell::new(None));
+        let point_on: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let nav_delegate =
-            NavDelegate::new(mtm, last_load.clone(), error_for.clone(), pending_error.clone(), download_msg.clone(), new_window_msg.clone());
+            NavDelegate::new(mtm, last_load.clone(), error_for.clone(), pending_error.clone(), download_msg.clone(), new_window_msg.clone(), point_on.clone());
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
             webview.setUIDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
@@ -680,6 +704,7 @@ impl WebView {
             find_msg,
             download_msg,
             new_window_msg,
+            point_on,
             _nav_delegate: nav_delegate,
             _point_handler: point_handler,
         };
@@ -889,6 +914,7 @@ impl WebView {
 
     /// Turn the page's "point at an element" picker on or off.
     pub fn set_point_mode(&self, on: bool) {
+        self.point_on.set(on);
         self.eval(if on { POINT_ON_JS } else { POINT_OFF_JS });
     }
 
