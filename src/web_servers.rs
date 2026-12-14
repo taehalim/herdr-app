@@ -114,9 +114,157 @@ fn parse_endpoint(name: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
+/// What probing a server's `/` found: a page's title and raw favicon bytes.
+/// `probe` returns `None` when the server isn't an HTML page (filtering out
+/// databases, system agents, and other non-web listeners).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageProbe {
+    pub title: Option<String>,
+    pub favicon: Option<Vec<u8>>,
+}
+
+/// GET the server's root over HTTP (via curl, which handles redirects, chunked
+/// transfer, and gzip). Returns a probe only for HTML pages. Blocking.
+pub fn probe(host: &str, port: u16) -> Option<PageProbe> {
+    let base = format!("http://{host}:{port}");
+    let html = curl_text(&format!("{base}/"))?;
+    if !looks_like_html(&html) {
+        return None;
+    }
+    let favicon = favicon_href(&html)
+        .map(|href| join_url(&base, &href))
+        .or_else(|| Some(format!("{base}/favicon.ico")))
+        .and_then(|url| curl_bytes(&url))
+        .filter(|b| !b.is_empty());
+    Some(PageProbe {
+        title: extract_title(&html),
+        favicon,
+    })
+}
+
+/// Fetch a URL's text body, capped in size and time. `None` on any error.
+fn curl_text(url: &str) -> Option<String> {
+    let out = crate::spawn::command("curl")
+        .args(["-sL", "--compressed", "-m", "2", "--max-filesize", "3000000", "-A", "Herdr", url])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Fetch a URL's raw bytes (for a favicon); `-f` so HTTP errors yield nothing.
+fn curl_bytes(url: &str) -> Option<Vec<u8>> {
+    let out = crate::spawn::command("curl")
+        .args(["-sLf", "-m", "2", "--max-filesize", "1000000", "-A", "Herdr", url])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let head = body.get(..body.len().min(4096)).unwrap_or(body).to_ascii_lowercase();
+    ["<!doctype html", "<html", "<head", "<title", "<meta", "<body"]
+        .iter()
+        .any(|needle| head.contains(needle))
+}
+
+fn title_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap())
+}
+
+fn extract_title(html: &str) -> Option<String> {
+    let raw = title_regex().captures(html)?.get(1)?.as_str();
+    let text = decode_entities(raw);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().take(120).collect();
+    (!text.is_empty()).then_some(text)
+}
+
+fn link_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?is)<link\b[^>]*>").unwrap())
+}
+
+/// The href of the first `<link rel="...icon...">`, if any.
+fn favicon_href(html: &str) -> Option<String> {
+    link_regex().find_iter(html).find_map(|m| {
+        let tag = m.as_str();
+        let rel = tag_attr(tag, "rel")?;
+        if !rel.to_ascii_lowercase().contains("icon") {
+            return None;
+        }
+        tag_attr(tag, "href").filter(|h| !h.is_empty())
+    })
+}
+
+/// Value of an HTML attribute within a single tag (either quote style).
+fn tag_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let at = lower.match_indices(name).find(|&(i, _)| {
+        // Preceded by whitespace and followed by `=` (allowing spaces).
+        tag[..i].chars().last().is_none_or(char::is_whitespace)
+            && tag[i + name.len()..].trim_start().starts_with('=')
+    })?;
+    let after = tag[at.0 + name.len()..].trim_start();
+    let after = after.strip_prefix('=')?.trim_start();
+    let (quote, rest) = after.split_at(after.chars().next().filter(|c| *c == '"' || *c == '\'').map(char::len_utf8)?);
+    rest.find(quote).map(|end| rest[..end].to_string())
+}
+
+/// Resolve a (possibly relative) favicon href against the server's base URL.
+fn join_url(base: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        href.to_string()
+    } else if let Some(rest) = href.strip_prefix("//") {
+        format!("http://{rest}")
+    } else if href.starts_with('/') {
+        format!("{base}{href}")
+    } else {
+        format!("{base}/{href}")
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_title_and_decodes_entities() {
+        let html = "<html><head><title>  Vite &amp; React\n</title></head>";
+        assert_eq!(extract_title(html).as_deref(), Some("Vite & React"));
+    }
+
+    #[test]
+    fn finds_favicon_href_with_either_quotes() {
+        let html = r#"<link rel="shortcut icon" href="/favicon.png"><link rel='stylesheet' href='x'>"#;
+        assert_eq!(favicon_href(html).as_deref(), Some("/favicon.png"));
+        assert_eq!(favicon_href("<link rel=stylesheet href=x>"), None);
+    }
+
+    #[test]
+    fn joins_urls() {
+        assert_eq!(join_url("http://localhost:3000", "/a.ico"), "http://localhost:3000/a.ico");
+        assert_eq!(join_url("http://localhost:3000", "a.ico"), "http://localhost:3000/a.ico");
+        assert_eq!(join_url("http://localhost:3000", "https://cdn/x.ico"), "https://cdn/x.ico");
+    }
+
+    #[test]
+    fn html_detection() {
+        assert!(looks_like_html("<!DOCTYPE html><html>"));
+        assert!(!looks_like_html("{\"json\":true}"));
+    }
 
     #[test]
     fn parses_fields_and_dedupes_ipv4_ipv6() {
