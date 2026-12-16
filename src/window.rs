@@ -97,6 +97,10 @@ enum ZoomOp {
 // under the "HerdrWeb" context and handled on the browser pane.
 gpui::actions!(herdr_web, [WebFocusAddress, WebReloadPage, WebFindPage, WebEscape, WebNewTab, WebCloseTab, WebReopenTab, WebBack, WebForward, WebZoomIn, WebZoomOut, WebZoomReset]);
 
+/// How many closed browser tabs to keep for ⌘⇧T (and the "Recently closed"
+/// list), per browser instance, so the stack doesn't grow unbounded.
+const WEB_CLOSED_CAP: usize = 25;
+
 /// Select the Nth browser tab (1-based; 9 = the last, like Chrome). A data action
 /// so one `reserve_action::<WebSelectTab>()` covers every ⌘1–⌘9 binding.
 #[derive(Clone, PartialEq, gpui::Action, serde::Deserialize)]
@@ -956,9 +960,9 @@ pub struct AppWindow {
     web_point_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// Per-tab decoded favicon (shown in the tab instead of the globe).
     web_favicons: HashMap<String, Arc<gpui::Image>>,
-    /// Per browser instance, a stack of closed tabs' last URLs, so ⌘⇧T reopens
-    /// the most recently closed tab at where it was.
-    web_closed: HashMap<String, Vec<String>>,
+    /// Per browser instance, a capped stack of closed tabs as `(index, url)`, so
+    /// ⌘⇧T reopens the most recently closed tab at the slot it was closed from.
+    web_closed: HashMap<String, Vec<(usize, String)>>,
     /// A web tab whose address bar should grab focus (select-all) on the next
     /// render — set when a new/reopened tab is created so the person can type.
     web_focus_addr: Option<String>,
@@ -5379,15 +5383,21 @@ impl AppWindow {
                     return self.fail("web.tab.close needs pane and tab");
                 };
                 self.ensure_web_tabs();
-                // Remember where the tab was, so ⌘⇧T can reopen it there (skip the
-                // empty start screen — nothing to restore).
-                let closed_url = self.web_urls.borrow().get(&tab).cloned().filter(|u| !u.trim().is_empty());
-                if let Some(url) = closed_url {
-                    self.web_closed.entry(pane.clone()).or_default().push(url);
-                }
                 let Some(i) = self.web_tabs.get(&pane).and_then(|l| l.iter().position(|t| *t == tab)) else {
                     return;
                 };
+                // Remember where the tab was, so ⌘⇧T can reopen it there (skip the
+                // empty start screen — nothing to restore). Cap the stack so it
+                // doesn't grow without bound over a long session.
+                let closed_url = self.web_urls.borrow().get(&tab).cloned().filter(|u| !u.trim().is_empty());
+                if let Some(url) = closed_url {
+                    let stack = self.web_closed.entry(pane.clone()).or_default();
+                    stack.push((i, url));
+                    if stack.len() > WEB_CLOSED_CAP {
+                        let excess = stack.len() - WEB_CLOSED_CAP;
+                        stack.drain(0..excess);
+                    }
+                }
                 let was_active = self.web_active.get(&pane) == Some(&tab);
                 self.web_tabs.get_mut(&pane).expect("pane exists").remove(i);
                 self.drop_web_tab_state(&tab);
@@ -7812,7 +7822,7 @@ impl AppWindow {
                     .child(div().flex_1().min_w_0().truncate().text_size(z(11.5)).text_color(c("dim")).child(url.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(list) = this.web_closed.get_mut(&scope) {
-                            list.retain(|x| x != &u);
+                            list.retain(|(_, x)| x != &u);
                         }
                         this.run("web.go", json!({ "id": tab, "url": u }), window, cx);
                     }))
@@ -8365,6 +8375,7 @@ impl AppWindow {
                     let closed = {
                         let mut seen = std::collections::HashSet::new();
                         self.web_closed.get(&pane).into_iter().flatten().rev()
+                            .map(|(_, u)| u)
                             .filter(|u| seen.insert((*u).clone()))
                             .take(6).cloned().collect::<Vec<_>>()
                     };
@@ -8418,9 +8429,20 @@ impl AppWindow {
                         }
                     }))
                     .on_action(cx.listener(move |this, _: &WebReopenTab, window, cx| {
-                        if let Some(url) = this.web_closed.get_mut(&k_reopen).and_then(Vec::pop) {
+                        if let Some((idx, url)) = this.web_closed.get_mut(&k_reopen).and_then(Vec::pop) {
                             this.run("web.tab.new", json!({ "pane": k_reopen }), window, cx);
                             if let Some(tab) = this.web_active.get(&k_reopen).cloned() {
+                                // web.tab.new appends; move it back to the slot it was
+                                // closed from, so ⌘⇧T restores position like Chrome.
+                                if let Some(list) = this.web_tabs.get_mut(&k_reopen) {
+                                    if let Some(from) = list.iter().position(|t| *t == tab) {
+                                        let to = idx.min(list.len().saturating_sub(1));
+                                        if from != to {
+                                            let t = list.remove(from);
+                                            list.insert(to, t);
+                                        }
+                                    }
+                                }
                                 this.run("web.go", json!({ "id": tab, "url": url }), window, cx);
                             }
                         }
