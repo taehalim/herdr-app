@@ -4406,15 +4406,7 @@ impl AppWindow {
         if self.model.active_space().is_none_or(|s| s.machine.is_some()) {
             return false;
         }
-        // A pane on its landing (no tabs) shows the start page, as does a tab with no
-        // URL — in either case the dev-server cards would be visible.
-        let landing = self.shown_chrome().walk().into_iter().any(|n| {
-            matches!(n.content(), Some(Content::Web { .. }))
-                && self.web_tabs.get(&self.web_pane_scope(&n.id)).is_none_or(|t| t.is_empty())
-        });
-        if landing {
-            return true;
-        }
+        // Only a blank tab (no URL) shows the dev-server cards, so only scan then.
         let urls = self.web_urls.borrow();
         self.web_active
             .values()
@@ -4702,6 +4694,10 @@ impl AppWindow {
             return t;
         }
         self.run("web.tab.new", json!({ "pane": pane }), window, cx);
+        // web.tab.new focuses the new tab's address bar for typing, but here we're
+        // navigating straight away — leave focus off so the bar shows the loaded URL
+        // (a focused, empty bar wouldn't be overwritten by the live-URL sync).
+        self.web_focus_addr = None;
         self.web_active.get(pane).cloned().unwrap_or_else(|| pane.to_string())
     }
 
@@ -8383,9 +8379,22 @@ impl AppWindow {
                                     .overflow_hidden().bg(c("background")).children(page_el),
                             ),
                     }
+                } else if no_tabs {
+                    // Every tab closed: a clean panel empty state, matching herdr's
+                    // "No space open" (a title and the shortcut to open a tab, no
+                    // button). The new-tab start page belongs to an actual tab, not here.
+                    let hint = format!("Press {} to open a tab.", crate::keys::shortcut_label("cmd-t"));
+                    div()
+                        .flex_1().flex().items_center().justify_center()
+                        .child(div().w_full().max_w(z(420.0)).min_w_0()
+                            .flex().flex_col().items_center().gap(z(8.0))
+                            .p(z(12.0)).text_center().whitespace_normal()
+                            .child(div().text_size(z(16.0)).font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c("foreground")).child("No tabs open"))
+                            .child(div().w_full().text_size(z(13.0)).text_color(c("muted")).child(hint)))
                 } else {
-                    // No page: the start page — shown as the panel's landing (no tabs)
-                    // and in a blank new tab alike. Its dev-server cards open in a tab.
+                    // A new, blank tab (has a toolbar): the start page — dev-server
+                    // cards to open in this tab, or a quiet hint to type an address.
                     let own = self.web_space_servers();
                     let others = self.web_other_servers();
                     // Most-recent first, de-duplicated, capped — for one-click reopen.
@@ -8396,29 +8405,15 @@ impl AppWindow {
                             .filter(|u| seen.insert((*u).clone()))
                             .take(6).cloned().collect::<Vec<_>>()
                     };
-                    if !own.is_empty() || !others.is_empty() || !closed.is_empty() {
-                        self.render_web_start_servers(own, others, closed, &pane, &id, cx)
-                    } else if no_tabs {
-                        // Nothing to suggest and no tab open: the panel's empty state,
-                        // matching herdr's "No space open" — a title and the shortcut
-                        // to open a tab, no button.
-                        let hint = format!("Press {} to open a tab.", crate::keys::shortcut_label("cmd-t"));
-                        div()
-                            .flex_1().flex().items_center().justify_center()
-                            .child(div().w_full().max_w(z(420.0)).min_w_0()
-                                .flex().flex_col().items_center().gap(z(8.0))
-                                .p(z(12.0)).text_center().whitespace_normal()
-                                .child(div().text_size(z(16.0)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c("foreground")).child("No tabs open"))
-                                .child(div().w_full().text_size(z(13.0)).text_color(c("muted")).child(hint)))
-                    } else {
-                        // A blank new tab (has a toolbar): a quiet hint to type an address.
+                    if own.is_empty() && others.is_empty() && closed.is_empty() {
                         div()
                             .flex_1().flex().flex_col().items_center().justify_center()
                             .gap(z(8.0)).px(z(24.0))
                             .child(gpui::svg().path("icons/globe.svg").size(z(22.0)).text_color(c("dim")))
                             .child(div().text_size(z(12.5)).text_color(c("dim"))
                                 .child("Enter an address in the bar above"))
+                    } else {
+                        self.render_web_start_servers(own, others, closed, &pane, &id, cx)
                     }
                 };
 
