@@ -4346,9 +4346,10 @@ impl AppWindow {
         match web_id {
             Some(node_id) => {
                 // layout.select targets the raw layout node; the browser state is
-                // keyed per active tab, so load into that scoped pane's active tab.
+                // keyed per active tab, so load into that scoped pane's active tab —
+                // opening one if the pane is on its empty landing.
                 let pane = self.web_pane_scope(&node_id);
-                let tab = self.web_active.get(&pane).cloned().unwrap_or_else(|| pane.clone());
+                let tab = self.web_tab_for(&pane, window, cx);
                 self.run_as("layout.select", json!({ "stack": "panel-body", "child": node_id }), true, window, cx);
                 self.run_as("layout.show", json!({ "id": "panel" }), true, window, cx);
                 self.run_as("web.go", json!({ "id": tab, "url": url }), true, window, cx);
@@ -4404,6 +4405,15 @@ impl AppWindow {
     fn web_wants_server_scan(&self) -> bool {
         if self.model.active_space().is_none_or(|s| s.machine.is_some()) {
             return false;
+        }
+        // A pane on its landing (no tabs) shows the start page, as does a tab with no
+        // URL — in either case the dev-server cards would be visible.
+        let landing = self.shown_chrome().walk().into_iter().any(|n| {
+            matches!(n.content(), Some(Content::Web { .. }))
+                && self.web_tabs.get(&self.web_pane_scope(&n.id)).is_none_or(|t| t.is_empty())
+        });
+        if landing {
+            return true;
         }
         let urls = self.web_urls.borrow();
         self.web_active
@@ -4673,11 +4683,26 @@ impl AppWindow {
             .map(|n| self.web_pane_scope(&n.id))
             .collect();
         for p in panes {
-            self.web_tabs.entry(p.clone()).or_insert_with(|| vec![p.clone()]);
-            self.web_active.entry(p.clone()).or_insert_with(|| p.clone());
+            // No auto-created tab: a fresh pane starts with none and shows the start
+            // page as the panel's landing (not a "New Tab" tab). A tab appears when
+            // the person opens a URL, a server card, or presses ⌘T / "+".
+            self.web_tabs.entry(p.clone()).or_default();
             self.web_tab_scroll.entry(p.clone()).or_insert_with(ScrollHandle::new);
         }
         self.prune_dead_web_panes();
+    }
+
+    /// The pane's active browser tab, creating one if it has none — so opening a URL
+    /// or a server card from the empty landing lands in a real tab.
+    fn web_tab_for(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.ensure_web_tabs();
+        if let Some(t) = self.web_active.get(pane).cloned()
+            && self.web_tabs.get(pane).is_some_and(|l| l.contains(&t))
+        {
+            return t;
+        }
+        self.run("web.tab.new", json!({ "pane": pane }), window, cx);
+        self.web_active.get(pane).cloned().unwrap_or_else(|| pane.to_string())
     }
 
     /// Tear down the browser instance of any center tab that no longer exists, so
@@ -4755,7 +4780,7 @@ impl AppWindow {
         for n in self.shown_chrome().walk() {
             let Some(Content::Web { url }) = n.content() else { continue };
             let pane = self.web_pane_scope(&n.id);
-            for tab in self.web_tabs.get(&pane).cloned().unwrap_or_else(|| vec![pane.clone()]) {
+            for tab in self.web_tabs.get(&pane).cloned().unwrap_or_default() {
                 let base = if tab == pane { url.clone() } else { String::new() };
                 let eff = self.web_urls.borrow().get(&tab).cloned().unwrap_or(base);
                 out.push((tab, eff));
@@ -7748,7 +7773,7 @@ impl AppWindow {
         // detail line for servers from other Spaces.
         let card_view = |card: WebServerCard, context: Option<&str>| {
             let server = card.server;
-            let tab = id.to_string();
+            let pane_s = pane.to_string();
             let url = server.url();
             let primary = card.title.clone().unwrap_or_else(|| server.address());
             let detail = match card.title {
@@ -7792,7 +7817,8 @@ impl AppWindow {
                         ),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.run("web.go", json!({ "id": tab, "url": url }), window, cx);
+                    let t = this.web_tab_for(&pane_s, window, cx);
+                    this.run("web.go", json!({ "id": t, "url": url }), window, cx);
                 }))
         };
         let section_header = |text: String| {
@@ -7816,7 +7842,7 @@ impl AppWindow {
         // this tab. Clicking also drops it from the ⌘⇧T reopen stack.
         if !closed.is_empty() {
             let closed_row = |url: String| {
-                let (tab, scope, u) = (id.to_string(), pane.to_string(), url.clone());
+                let (scope, u) = (pane.to_string(), url.clone());
                 let primary = web_host(&url).unwrap_or_else(|| url.clone());
                 div()
                     .id(SharedString::from(format!("web-closed-{id}-{url}")))
@@ -7831,7 +7857,8 @@ impl AppWindow {
                         if let Some(list) = this.web_closed.get_mut(&scope) {
                             list.retain(|(_, x)| x != &u);
                         }
-                        this.run("web.go", json!({ "id": tab, "url": u }), window, cx);
+                        let t = this.web_tab_for(&scope, window, cx);
+                        this.run("web.go", json!({ "id": t, "url": u }), window, cx);
                     }))
             };
             col = col
@@ -7937,7 +7964,7 @@ impl AppWindow {
                 let z = settings::z;
                 // Tabs within this pane; the active one is shown, others stay alive
                 // and hidden. The active tab id keys its WebView/input/URL.
-                let tabs = self.web_tabs.get(&pane).cloned().unwrap_or_else(|| vec![pane.clone()]);
+                let tabs = self.web_tabs.get(&pane).cloned().unwrap_or_default();
                 let id = self.web_active.get(&pane).cloned().unwrap_or_else(|| pane.clone());
                 // This browser fills one layout pane (`n.id`); reuse herdr's pane
                 // zoom to maximize it within the tab, like a terminal pane. Only
@@ -8298,14 +8325,14 @@ impl AppWindow {
                     .when(hidden_right > 0, |d| d.child(fade(false)))
                     .children(left_pill)
                     .children(right_pill);
-                // A contained panel header matching the other (bare) panels: 32px tall,
-                // px14, the "Browser" title and the tabs vertically centered in one row
-                // (so their text lines up with each other and with the sibling panels'
-                // titles). The tabs don't reach the panel's top edge.
-                // Chrome rows share one height so they read as a consistent stack.
-                let chrome_h = z(38.0);
+                // The header matches the other (bare) panels' title row — 32px tall,
+                // px14, medium 12.5px — so "Browser" lines up exactly with the "Files"
+                // and "Changes" titles; the tabs (26px) center in it. The toolbar below
+                // is a touch taller to give the address bar room.
+                let header_h = z(32.0);
+                let toolbar_h = z(38.0);
                 let header = div()
-                    .flex_none().h(chrome_h).w_full().min_w_0().overflow_hidden()
+                    .flex_none().h(header_h).w_full().min_w_0().overflow_hidden()
                     .bg(c("background"))
                     .flex().flex_row().items_center().gap(z(8.0))
                     .px(z(14.0))
@@ -8317,7 +8344,7 @@ impl AppWindow {
                     .child(div().flex_1().min_w_0())
                     .children(zoom_btn);
                 let toolbar = div()
-                    .flex_none().h(chrome_h).min_w_0()
+                    .flex_none().h(toolbar_h).min_w_0()
                     .flex().items_center().gap(z(2.0))
                     .px(z(8.0))
                     .child(nav_button("mods/workspace-chrome/arrow-left.svg", format!("{id}-back"), NavAct::Back, can_back, 16.0))
@@ -8356,33 +8383,9 @@ impl AppWindow {
                                     .overflow_hidden().bg(c("background")).children(page_el),
                             ),
                     }
-                } else if no_tabs {
-                    // Panel-level empty state (every tab closed) — distinct from a
-                    // new tab's start page, the way Orca shows its worktree landing
-                    // rather than a new-tab page. Centered like herdr's "No space
-                    // open", with a button to open the first tab.
-                    let new_pane = pane.clone();
-                    div()
-                        .flex_1().flex().items_center().justify_center()
-                        .child(div().w_full().max_w(z(420.0)).min_w_0()
-                            .flex().flex_col().items_center().gap(z(10.0))
-                            .p(z(12.0)).text_center().whitespace_normal()
-                            .child(div().flex().flex_col().items_center().gap(z(6.0))
-                                .child(div().text_size(z(16.0)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c("foreground")).child("No tabs open"))
-                                .child(div().w_full().text_size(z(13.0)).text_color(c("muted"))
-                                    .child("Open a tab to start browsing.")))
-                            .child(div().id("web-empty-newtab")
-                                .flex().items_center().gap(z(6.0)).h(z(30.0)).px(z(12.0))
-                                .rounded(z(8.0)).cursor_pointer()
-                                .bg(c("raised")).border_1().border_color(c("border"))
-                                .hover(|s| s.border_color(c("accent")))
-                                .child(gpui::svg().path("mods/workspace-chrome/plus.svg").size(z(14.0)).flex_none().text_color(c("muted")))
-                                .child(div().text_size(z(12.5)).text_color(c("foreground")).child("New tab"))
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.run("web.tab.new", json!({ "pane": new_pane }), w, cx)
-                                }))))
                 } else {
+                    // No page: the start page — shown as the panel's landing (no tabs)
+                    // and in a blank new tab alike. Its dev-server cards open in a tab.
                     let own = self.web_space_servers();
                     let others = self.web_other_servers();
                     // Most-recent first, de-duplicated, capped — for one-click reopen.
@@ -8393,17 +8396,29 @@ impl AppWindow {
                             .filter(|u| seen.insert((*u).clone()))
                             .take(6).cloned().collect::<Vec<_>>()
                     };
-                    if own.is_empty() && others.is_empty() && closed.is_empty() {
-                        // A blank new tab (nothing to suggest): a quiet hint to type
-                        // an address, not the heavier "No tabs" panel state above.
+                    if !own.is_empty() || !others.is_empty() || !closed.is_empty() {
+                        self.render_web_start_servers(own, others, closed, &pane, &id, cx)
+                    } else if no_tabs {
+                        // Nothing to suggest and no tab open: the panel's empty state,
+                        // matching herdr's "No space open" — a title and the shortcut
+                        // to open a tab, no button.
+                        let hint = format!("Press {} to open a tab.", crate::keys::shortcut_label("cmd-t"));
+                        div()
+                            .flex_1().flex().items_center().justify_center()
+                            .child(div().w_full().max_w(z(420.0)).min_w_0()
+                                .flex().flex_col().items_center().gap(z(8.0))
+                                .p(z(12.0)).text_center().whitespace_normal()
+                                .child(div().text_size(z(16.0)).font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c("foreground")).child("No tabs open"))
+                                .child(div().w_full().text_size(z(13.0)).text_color(c("muted")).child(hint)))
+                    } else {
+                        // A blank new tab (has a toolbar): a quiet hint to type an address.
                         div()
                             .flex_1().flex().flex_col().items_center().justify_center()
                             .gap(z(8.0)).px(z(24.0))
                             .child(gpui::svg().path("icons/globe.svg").size(z(22.0)).text_color(c("dim")))
                             .child(div().text_size(z(12.5)).text_color(c("dim"))
                                 .child("Enter an address in the bar above"))
-                    } else {
-                        self.render_web_start_servers(own, others, closed, &pane, &id, cx)
                     }
                 };
 
