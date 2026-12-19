@@ -851,6 +851,14 @@ impl WebView {
         unsafe { self.webview.estimatedProgress() }
     }
 
+    /// Whether the pane is showing a built-in error page (or one is queued). Tools
+    /// that act on real page content, like the element picker, disable here —
+    /// there's nothing on the error page worth pointing at. Cleared by the next
+    /// `load`/`back`/`forward`/`reload`.
+    pub fn is_error_showing(&self) -> bool {
+        self.error_for.borrow().is_some()
+    }
+
     /// Take the latest favicon data URL the page posted, if any.
     pub fn take_favicon(&self) -> Option<String> {
         self.favicon_msg.borrow_mut().take()
