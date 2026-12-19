@@ -494,19 +494,21 @@ paint();post();
 const POINT_ON_TMPL: &str = r#"(function(){
 if(window.__herdrPick)return;
 var box=document.createElement('div');
-box.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;border:2px solid __ACCENT__;background:__ACCENT_FILL__;border-radius:3px;display:none';
+box.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;border:1px solid __ACCENT__;background:__ACCENT_FILL__;border-radius:3px;display:none';
 (document.body||document.documentElement).appendChild(box);
-// A label pinned to the viewport's top-left naming the hovered element, so it never
-// clips at the page edge or covers the element it describes.
+// A label naming the hovered element, anchored to its outline's top-left corner
+// (DevTools-style), flipping just inside when there's no room above or to the left.
 var lbl=document.createElement('div');
-lbl.style.cssText='position:fixed;top:8px;left:8px;z-index:2147483647;pointer-events:none;box-sizing:border-box;max-width:calc(100vw - 16px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:__LBG__;color:__LFG__;border:1px solid __LBORDER__;border-radius:6px;padding:3px 8px;font:12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;box-shadow:0 1px 4px rgba(0,0,0,0.28);display:none';
+lbl.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;box-sizing:border-box;max-width:calc(100vw - 16px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:__LBG__;color:__LFG__;border:1px solid __LBORDER__;border-radius:6px;padding:3px 8px;font:12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;box-shadow:0 1px 4px rgba(0,0,0,0.28);display:none';
 (document.body||document.documentElement).appendChild(lbl);
 var cur=null,lx=0,ly=0;
-function sel(el){if(!el||el===document.body)return 'body';if(el.id)return '#'+el.id;var n=el.tagName.toLowerCase();if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
+// Tag first, then its id or classes (DevTools' `h1#entry-title` form), so the tag
+// is always visible even when the element has an id.
+function sel(el){if(!el||el===document.body)return 'body';var n=el.tagName.toLowerCase();if(el.id){n+='#'+el.id;}else if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
 // The label: the element's selector, plus its own text when it's a leaf (so a
-// heading reads `h1 "Title"` while a container reads just `header.entry-header`).
+// heading reads `h1#entry-title "Title"` while a container reads just its selector).
 function desc(el){var s=sel(el);if(!(el.children&&el.children.length)){var t=(el.textContent||'').replace(/\s+/g,' ').trim();if(t&&t.length<=60)return s+' "'+t+'"';}return s;}
-function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box||el===lbl){box.style.display='none';lbl.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';lbl.textContent=desc(el);lbl.style.display='block';}
+function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box||el===lbl){box.style.display='none';lbl.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';lbl.textContent=desc(el);lbl.style.display='block';var lw=lbl.offsetWidth,lh=lbl.offsetHeight;var lt=r.top-lh-2;if(lt<2)lt=r.top+2;var ll=r.left;if(ll<2)ll=2;var mx=window.innerWidth-lw-2;if(ll>mx)ll=Math.max(2,mx);lbl.style.left=ll+'px';lbl.style.top=lt+'px';}
 function mv(e){lx=e.clientX;ly=e.clientY;at(lx,ly);}
 // Scrolling moves elements under a stationary cursor: re-hit-test at the last
 // pointer so the outline tracks what's actually there, not a stale rect.
