@@ -219,7 +219,7 @@ define_class!(
         fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             unsafe { web_view.evaluateJavaScript_completionHandler(&NSString::from_str(FAVICON_JS), None) };
             if self.ivars().point_on.get() {
-                unsafe { web_view.evaluateJavaScript_completionHandler(&NSString::from_str(POINT_ON_JS), None) };
+                unsafe { web_view.evaluateJavaScript_completionHandler(&NSString::from_str(&point_on_js()), None) };
             }
         }
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
@@ -486,21 +486,31 @@ paint();post();
 };
 })();"#;
 
-/// Enters "point" mode in the page: hover outlines the element under the cursor;
-/// a click captures its context and posts it to the `herdrPoint` handler, then
-/// exits. Injected on demand (not at document start).
-const POINT_ON_JS: &str = r#"(function(){
+/// Enters "point" mode in the page: hover outlines the element under the cursor
+/// and names it in a label pinned to the viewport's top-left; a click captures its
+/// context and posts it to the `herdrPoint` handler, then exits. Injected on demand
+/// (not at document start). A template — `point_on_js` fills the `__…__` colors from
+/// the live theme so the outline and label match the app (and aren't a stray blue).
+const POINT_ON_TMPL: &str = r#"(function(){
 if(window.__herdrPick)return;
 var box=document.createElement('div');
-box.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;border:2px solid #4f8cff;background:rgba(79,140,255,0.14);border-radius:3px;display:none';
+box.style.cssText='position:fixed;z-index:2147483647;pointer-events:none;border:2px solid __ACCENT__;background:__ACCENT_FILL__;border-radius:3px;display:none';
 (document.body||document.documentElement).appendChild(box);
+// A label pinned to the viewport's top-left naming the hovered element, so it never
+// clips at the page edge or covers the element it describes.
+var lbl=document.createElement('div');
+lbl.style.cssText='position:fixed;top:8px;left:8px;z-index:2147483647;pointer-events:none;box-sizing:border-box;max-width:calc(100vw - 16px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:__LBG__;color:__LFG__;border:1px solid __LBORDER__;border-radius:6px;padding:3px 8px;font:12px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;box-shadow:0 1px 4px rgba(0,0,0,0.28);display:none';
+(document.body||document.documentElement).appendChild(lbl);
 var cur=null,lx=0,ly=0;
-function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box){box.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';}
+function sel(el){if(!el||el===document.body)return 'body';if(el.id)return '#'+el.id;var n=el.tagName.toLowerCase();if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
+// The label: the element's selector, plus its own text when it's a leaf (so a
+// heading reads `h1 "Title"` while a container reads just `header.entry-header`).
+function desc(el){var s=sel(el);if(!(el.children&&el.children.length)){var t=(el.textContent||'').replace(/\s+/g,' ').trim();if(t&&t.length<=60)return s+' "'+t+'"';}return s;}
+function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box||el===lbl){box.style.display='none';lbl.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';lbl.textContent=desc(el);lbl.style.display='block';}
 function mv(e){lx=e.clientX;ly=e.clientY;at(lx,ly);}
 // Scrolling moves elements under a stationary cursor: re-hit-test at the last
 // pointer so the outline tracks what's actually there, not a stale rect.
 function scl(){at(lx,ly);}
-function sel(el){if(!el||el===document.body)return 'body';if(el.id)return '#'+el.id;var n=el.tagName.toLowerCase();if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
 function styles(el){try{var cs=getComputedStyle(el);var props=['display','position','width','height','margin','padding','color','background-color','font-size','font-weight','line-height','border','border-radius','box-shadow','flex','gap','align-items','justify-content','text-align','opacity','z-index','overflow'];var out=[];for(var i=0;i<props.length;i++){var v=cs.getPropertyValue(props[i]);if(v&&v!=='none'&&v!=='normal'&&v!=='auto'&&v!=='0px'&&v!=='rgba(0, 0, 0, 0)')out.push(props[i]+': '+v);}return out.join('; ');}catch(_){return '';}}
 function stop(e){e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();}
 function clk(e){stop(e);var el=cur||e.target;var info={url:location.href,title:document.title,tag:el.tagName.toLowerCase(),selector:sel(el),text:(el.innerText||el.textContent||'').trim().slice(0,600),html:(el.outerHTML||'').slice(0,2000),css:styles(el)};try{window.webkit.messageHandlers.herdrPoint.postMessage(JSON.stringify(info));}catch(_){}
@@ -516,10 +526,42 @@ for(var i=0;i<swallow.length;i++)ls.push([swallow[i],stop]);
 // pointer cursor otherwise, so hovering one would switch away from crosshair.
 var sty=document.createElement('style');sty.textContent='*{cursor:crosshair!important}';
 (document.head||document.documentElement).appendChild(sty);
-window.__herdrPick={ls:ls,box:box,sty:sty};
-window.__herdrPickOff=function(){var p=window.__herdrPick;if(!p)return;for(var i=0;i<p.ls.length;i++)document.removeEventListener(p.ls[i][0],p.ls[i][1],true);if(p.box&&p.box.parentNode)p.box.parentNode.removeChild(p.box);if(p.sty&&p.sty.parentNode)p.sty.parentNode.removeChild(p.sty);window.__herdrPick=null;};
+window.__herdrPick={ls:ls,box:box,lbl:lbl,sty:sty};
+window.__herdrPickOff=function(){var p=window.__herdrPick;if(!p)return;for(var i=0;i<p.ls.length;i++)document.removeEventListener(p.ls[i][0],p.ls[i][1],true);if(p.box&&p.box.parentNode)p.box.parentNode.removeChild(p.box);if(p.lbl&&p.lbl.parentNode)p.lbl.parentNode.removeChild(p.lbl);if(p.sty&&p.sty.parentNode)p.sty.parentNode.removeChild(p.sty);window.__herdrPick=null;};
 for(var j=0;j<ls.length;j++)document.addEventListener(ls[j][0],ls[j][1],true);
 })();"#;
+
+/// Fill `POINT_ON_TMPL`'s color placeholders from the live theme: the outline uses
+/// the app's `accent` (the blue the address bar and the rest of the UI use), and the
+/// label uses the popover/foreground/border tokens.
+fn point_on_js() -> String {
+    let t = crate::settings::theme();
+    let col = |name: &str, fallback: &str| t.get(name).cloned().unwrap_or_else(|| fallback.to_owned());
+    let accent = col("accent", "#61afef");
+    let fill = accent_fill(&accent);
+    POINT_ON_TMPL
+        .replace("__ACCENT_FILL__", &fill)
+        .replace("__ACCENT__", &accent)
+        .replace("__LBG__", &col("popover", "#2b2f36"))
+        .replace("__LFG__", &col("foreground", "#eeeeef"))
+        .replace("__LBORDER__", &col("border", "#ffffff24"))
+}
+
+/// A `rgba(...)` fill at ~14% from a `#rrggbb` hex, for the picker's wash. Falls
+/// back to the default accent wash if the color can't be parsed.
+fn accent_fill(hex: &str) -> String {
+    let h = hex.trim_start_matches('#');
+    if h.len() >= 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&h[0..2], 16),
+            u8::from_str_radix(&h[2..4], 16),
+            u8::from_str_radix(&h[4..6], 16),
+        )
+    {
+        return format!("rgba({r},{g},{b},0.14)");
+    }
+    "rgba(97,175,239,0.14)".to_owned()
+}
 
 const POINT_OFF_JS: &str = "if(window.__herdrPickOff)window.__herdrPickOff();";
 
@@ -974,7 +1016,7 @@ impl WebView {
     /// Turn the page's "point at an element" picker on or off.
     pub fn set_point_mode(&self, on: bool) {
         self.point_on.set(on);
-        self.eval(if on { POINT_ON_JS } else { POINT_OFF_JS });
+        if on { self.eval(&point_on_js()); } else { self.eval(POINT_OFF_JS); }
     }
 
     /// Take the most recent element the picker posted, if any.
