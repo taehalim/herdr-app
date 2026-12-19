@@ -8010,14 +8010,14 @@ impl AppWindow {
                 let ext_icon = has_page.then(|| {
                     div()
                         .id(SharedString::from(format!("web-{id}-ext")))
-                        .flex_none().size(z(20.0)).ml(z(4.0))
+                        .flex_none().size(z(22.0)).ml(z(2.0))
                         .flex().items_center().justify_center()
-                        .rounded(z(5.0)).cursor_pointer()
-                        .text_size(z(13.0)).text_color(c("muted"))
+                        .rounded_md().cursor_pointer()
+                        .text_color(c("muted"))
                         .opacity(0.0).group_hover(addr_group.clone(), |s| s.opacity(1.0))
                         .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
                         .tooltip(|_w, cx| cx.new(|_| TextTooltip("Open in external browser".into())).into())
-                        .child(gpui::svg().path("mods/workspace-chrome/external.svg").size(z(13.0)).flex_none().text_color(c("muted")))
+                        .child(gpui::svg().path("mods/workspace-chrome/external.svg").size(z(15.0)).flex_none().text_color(c("muted")))
                         .on_click(cx.listener(move |_this, _, _w, _cx| {
                             crate::links::open(&crate::links::Target::Url(ext_url.clone()));
                         }))
@@ -8101,7 +8101,7 @@ impl AppWindow {
                     ).absolute().top_0().left_0().size_full();
                     let mut b = point_base.cursor_pointer().text_color(point_ink)
                         .hover(|s| s.bg(c("hover")).text_color(c("foreground")))
-                        .tooltip(|_w, cx| cx.new(|_| TextTooltip("Point at items to ask about or change".into())).into())
+                        .tooltip(|_w, cx| cx.new(|_| TextTooltip("Point at an element for the agent".into())).into())
                         .child(pt_probe)
                         .child(gpui::svg().path("mods/workspace-chrome/pointer.svg").size(z(16.0)).text_color(point_ink))
                         .on_click(cx.listener(move |this, _, window, cx| {
