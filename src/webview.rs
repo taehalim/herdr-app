@@ -505,9 +505,10 @@ var cur=null,lx=0,ly=0;
 // A precise CSS selector (tag plus id or classes, DevTools' `h1#entry-title` form)
 // — sent to the agent so it can target the exact element.
 function sel(el){if(!el||el===document.body)return 'body';var n=el.tagName.toLowerCase();if(el.id){n+='#'+el.id;}else if(el.className&&typeof el.className==='string'){var c=el.className.trim().split(/\s+/).slice(0,2).filter(Boolean);if(c.length)n+='.'+c.join('.');}return n;}
-// The label stays readable: just the tag, plus the element's own text when it's a
-// leaf (so a heading reads `h1 "Title"` and a container reads just `header`).
-function desc(el){var n=(el===document.body)?'body':el.tagName.toLowerCase();if(!(el.children&&el.children.length)){var t=(el.textContent||'').replace(/\s+/g,' ').trim();if(t&&t.length<=60)return n+' "'+t+'"';}return n;}
+// The label: a leaf reads as its tag plus its own text (`h1 "Title"`), while a
+// container — where the tag alone (`div`) says little — reads as its selector
+// (`header.entry-header`) to tell it apart from its neighbours.
+function desc(el){if(el.children&&el.children.length)return sel(el);var n=(el===document.body)?'body':el.tagName.toLowerCase();var t=(el.textContent||'').replace(/\s+/g,' ').trim();if(t&&t.length<=60)return n+' "'+t+'"';return n;}
 function at(x,y){var el=document.elementFromPoint(x,y);if(!el||el===box||el===lbl){box.style.display='none';lbl.style.display='none';cur=null;return;}cur=el;var r=el.getBoundingClientRect();box.style.display='block';box.style.left=r.left+'px';box.style.top=r.top+'px';box.style.width=r.width+'px';box.style.height=r.height+'px';lbl.textContent=desc(el);lbl.style.display='block';var lw=lbl.offsetWidth,lh=lbl.offsetHeight;var lt=r.top-lh-2;if(lt<2)lt=r.top+2;if(lt<2)lt=2;var bot=window.innerHeight-lh-2;if(lt>bot)lt=Math.max(2,bot);var ll=r.left;if(ll<2)ll=2;var mx=window.innerWidth-lw-2;if(ll>mx)ll=Math.max(2,mx);lbl.style.left=ll+'px';lbl.style.top=lt+'px';}
 function mv(e){lx=e.clientX;ly=e.clientY;at(lx,ly);}
 // Scrolling moves elements under a stationary cursor: re-hit-test at the last
