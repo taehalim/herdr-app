@@ -4200,15 +4200,22 @@ impl AppWindow {
             let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             self.web_find_count.insert(id, (n("current"), n("total")));
         }
-        // Finished downloads → a toast with the saved path.
+        // Download lifecycle events → a start / complete / failed toast.
         let dls: Vec<String> = self
             .webviews
             .values()
             .filter_map(|wv| wv.take_download())
             .collect();
-        for path in dls {
-            let body = format!("Saved to {path}");
-            self.open_overlay(crate::mods::new_overlay_id(), json!({"kind":"toast","notification":{"title":"Download complete","body":body,"level":"info"}}), window, cx);
+        for raw in dls {
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("A file");
+            let note = match v.get("state").and_then(|s| s.as_str()) {
+                Some("start") => json!({"title":"Downloading…","body":name,"level":"info"}),
+                Some("fail") => json!({"title":"Download failed","body":format!("{name} couldn't be saved"),"level":"error"}),
+                // "done" (or anything else): name is the saved path.
+                _ => json!({"title":"Download complete","body":format!("Saved to {name}"),"level":"success"}),
+            };
+            self.open_overlay(crate::mods::new_overlay_id(), json!({"kind":"toast","notification":note}), window, cx);
         }
         // New-window requests (target=_blank / window.open) → open a new browser tab.
         let news: Vec<(String, String)> = self

@@ -132,6 +132,12 @@ fn unique_download_path(filename: &str) -> std::path::PathBuf {
     base
 }
 
+/// A download lifecycle event, as JSON the window drains and turns into a toast:
+/// `{"state":"start"|"done"|"fail","name":"<file or path>"}`.
+fn download_event(state: &str, name: &str) -> String {
+    serde_json::json!({ "state": state, "name": name }).to_string()
+}
+
 /// Shared slot for the URL most recently asked to load, so the navigation
 /// delegate can name the site in an error page.
 type LastLoad = Rc<RefCell<Option<String>>>;
@@ -153,10 +159,11 @@ struct NavDelegateIvars {
     last_load: LastLoad,
     error_for: ErrorFor,
     pending_error: PendingError,
-    /// The destination chosen for the in-progress download (moved to `download_msg`
-    /// when it finishes).
+    /// The destination chosen for the in-progress download (drives `is_downloading`;
+    /// its basename names the download in start/fail toasts).
     download_dest: RefCell<Option<String>>,
-    /// A finished download's path, drained by the window to show a toast.
+    /// The latest download lifecycle event (`download_event` JSON), drained by the
+    /// window to show a start / complete / failed toast.
     download_msg: PointMsg,
     /// A URL a page asked to open in a new window/tab (`target=_blank`, `window.open`),
     /// drained by the window to open a new browser tab.
@@ -306,18 +313,29 @@ define_class!(
             let path = unique_download_path(&suggested.to_string());
             let s = path.to_string_lossy().into_owned();
             self.ivars().download_dest.replace(Some(s.clone()));
+            // Announce the start so the window shows a "Downloading…" toast — clicking
+            // a download link otherwise gives no feedback until the file lands.
+            let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| s.clone());
+            self.ivars().download_msg.replace(Some(download_event("start", &name)));
             let url = unsafe { NSURL::fileURLWithPath(&NSString::from_str(&s)) };
             handler.call((Retained::as_ptr(&url) as *mut NSURL,));
         }
         #[unsafe(method(downloadDidFinish:))]
         fn download_finished(&self, _download: &WKDownload) {
             if let Some(path) = self.ivars().download_dest.borrow_mut().take() {
-                self.ivars().download_msg.replace(Some(path));
+                self.ivars().download_msg.replace(Some(download_event("done", &path)));
             }
         }
+        // A download that fails midway must say so: without this the toast never
+        // comes and the user can't tell a stalled download from a finished one.
         #[unsafe(method(download:didFailWithError:resumeData:))]
         fn download_failed(&self, _download: &WKDownload, _error: &NSError, _resume: *mut objc2_foundation::NSData) {
-            self.ivars().download_dest.replace(None);
+            let dest = self.ivars().download_dest.borrow_mut().take();
+            let name = dest
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "A file".to_owned());
+            self.ivars().download_msg.replace(Some(download_event("fail", &name)));
         }
     }
 );
@@ -532,6 +550,12 @@ fn err_name(code: isize) -> &'static str {
 /// firewall, and DNS" line toggles a detail panel, like Chrome/Codex.
 fn error_html(host: &str, code: isize) -> String {
     let err = err_name(code);
+    // The host comes from a URL, so escape it before interpolating into the page
+    // (a malformed host like `a<b` would otherwise inject markup).
+    let host = host
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -601,7 +625,7 @@ pub struct WebView {
     favicon_msg: PointMsg,
     /// The latest find `{current,total}` the page posted, drained by the window.
     find_msg: PointMsg,
-    /// A finished download's path, drained by the window to show a toast.
+    /// The latest download lifecycle event (`download_event` JSON), drained by the window.
     download_msg: PointMsg,
     /// A URL a page asked to open in a new window/tab, drained by the window.
     new_window_msg: PointMsg,
@@ -865,7 +889,7 @@ impl WebView {
         self.find_msg.borrow_mut().take()
     }
 
-    /// Take the path of a download that just finished, if any.
+    /// Take the latest download lifecycle event (`download_event` JSON), if any.
     pub fn take_download(&self) -> Option<String> {
         self.download_msg.borrow_mut().take()
     }
