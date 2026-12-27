@@ -183,7 +183,7 @@ Open a new, empty tab in the browser pane `pane` and make it active.
 
 | Argument | Required |
 |---|---|
-| `pane` | no |
+| `pane` | yes |
 
 ## `web.tab.select`
 
@@ -196,7 +196,7 @@ Switch the browser pane `pane` to its tab `tab`.
 
 ## `web.tab.close`
 
-Close the browser tab `tab` in pane `pane` (keeps at least one).
+Close the browser tab `tab` in pane `pane`; closing the last one leaves the start screen.
 
 | Argument | Required |
 |---|---|

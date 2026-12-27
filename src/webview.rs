@@ -131,6 +131,34 @@ fn unique_download_path(filename: &str) -> std::path::PathBuf {
     base
 }
 
+/// Whether a `Content-Disposition` header value asks for the response to be saved.
+fn is_attachment(disposition: &str) -> bool {
+    let kind = disposition.split(';').next().unwrap_or("").trim();
+    kind.eq_ignore_ascii_case("attachment")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_trusted_site_is_the_host_and_port_of_an_https_address() {
+        assert_eq!(super::tls_site("https://localhost:8443/a?b#c").as_deref(), Some("localhost:8443"));
+        assert_eq!(super::tls_site("https://Dev.Example.com/x").as_deref(), Some("dev.example.com:443"));
+        assert_eq!(super::tls_site("https://user:pw@10.0.0.2:444").as_deref(), Some("10.0.0.2:444"));
+        assert_eq!(super::tls_site("https://[::1]:8443/").as_deref(), Some("::1:8443"));
+        assert_eq!(super::tls_site("https://[::1]/").as_deref(), Some("::1:443"));
+        assert_eq!(super::tls_site("http://localhost:8443/"), None);
+        assert_eq!(super::tls_site("https:///x"), None);
+    }
+
+    #[test]
+    fn only_an_attachment_disposition_is_saved() {
+        assert!(super::is_attachment("attachment; filename=\"a.txt\""));
+        assert!(super::is_attachment(" Attachment"));
+        assert!(!super::is_attachment("inline; filename=\"attachment.txt\""));
+        assert!(!super::is_attachment(""));
+    }
+}
+
 /// A download lifecycle event, as JSON the window drains and turns into a toast:
 /// `{"state":"start"|"done"|"fail","name":"<file or path>"}`.
 fn download_event(state: &str, name: &str) -> String {
@@ -158,6 +186,11 @@ struct NavDelegateIvars {
     last_load: LastLoad,
     error_for: ErrorFor,
     pending_error: PendingError,
+    /// The address whose certificate error page is showing, if any: only that
+    /// page's "open anyway" link is honored.
+    cert_error: ErrorFor,
+    /// An address to load again on the next frame (after "open anyway").
+    retry: PointMsg,
     /// The destination chosen for the in-progress download (drives `is_downloading`;
     /// its basename names the download in start/fail toasts).
     download_dest: RefCell<Option<String>>,
@@ -200,6 +233,25 @@ define_class!(
         // by cancelling the in-place navigation and posting the URL as a new window.
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_action(&self, _web_view: &WKWebView, action: &WKNavigationAction, handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>) {
+            // The certificate error page's "open anyway" link. Honored only while
+            // that page is the one showing, so no website can trust a host for you.
+            let target = unsafe { action.request().URL().and_then(|u| u.absoluteString()) }.map(|u| u.to_string());
+            if target.as_deref().is_some_and(|u| u.starts_with(PROCEED_URL)) {
+                let shown = unsafe { _web_view.URL().and_then(|u| u.absoluteString()) }.map(|u| u.to_string());
+                let failed = self.ivars().cert_error.borrow().clone();
+                // (The view may spell the same address slightly differently, so
+                // compare the sites.)
+                let shown_site = shown.as_deref().and_then(tls_site);
+                if let Some(url) = failed
+                    && let Some(site) = tls_site(&url)
+                    && shown_site.as_deref() == Some(site.as_str())
+                {
+                    TRUSTED_SITES.with_borrow_mut(|t| t.insert(site));
+                    self.ivars().retry.replace(Some(url));
+                }
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
             let to_new_tab = unsafe {
                 action.navigationType() == WKNavigationType::LinkActivated
                     && (action.modifierFlags().0 & objc2_app_kit::NSEventModifierFlags::Command.0 != 0
@@ -243,10 +295,16 @@ define_class!(
         }
         #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
         fn decide_response(&self, _web_view: &WKWebView, response: &WKNavigationResponse, handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>) {
-            let policy = if unsafe { response.canShowMIMEType() } {
-                WKNavigationResponsePolicy::Allow
-            } else {
+            // A server that says "attachment" wants the response saved, even when
+            // the type (text, an image, a PDF) is one the view could show.
+            let attachment = unsafe { response.response() }
+                .downcast_ref::<objc2_foundation::NSHTTPURLResponse>()
+                .and_then(|http| http.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
+                .is_some_and(|v| is_attachment(&v.to_string()));
+            let policy = if attachment || !unsafe { response.canShowMIMEType() } {
                 WKNavigationResponsePolicy::Download
+            } else {
+                WKNavigationResponsePolicy::Allow
             };
             handler.call((policy,));
         }
@@ -262,12 +320,30 @@ define_class!(
         // else (server trust, etc.) uses the default handling.
         #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
         fn auth_challenge(&self, _web_view: &WKWebView, challenge: &NSURLAuthenticationChallenge, handler: &block2::DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
+            // WebKit can hand over a proxy that forwards to the real challenge; debug
+            // builds check that a method exists on the class, so ask the target itself.
+            let target: *mut NSURLAuthenticationChallenge = unsafe { msg_send![challenge, forwardingTargetForSelector: objc2::sel!(protectionSpace)] };
+            // SAFETY: the target, when there is one, is the challenge the proxy keeps alive.
+            let challenge = unsafe { target.as_ref() }.unwrap_or(challenge);
             let space = challenge.protectionSpace();
             let method = space.authenticationMethod().to_string();
             let password_based = unsafe {
                 [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM]
                     .iter().any(|c| c.to_string() == method)
             };
+            // A site the person chose to open despite its certificate (this run only).
+            if method == unsafe { objc2_foundation::NSURLAuthenticationMethodServerTrust }.to_string()
+                && TRUSTED_SITES.with_borrow(|t| t.contains(&format!("{}:{}", space.host().to_string().to_ascii_lowercase(), space.port())))
+            {
+                // SAFETY: `serverTrust` is the trust object of this challenge, non-null
+                // for a server-trust challenge; `credentialForTrust:` only wraps it.
+                let trust: *mut SecTrust = unsafe { msg_send![&*space, serverTrust] };
+                if !trust.is_null() {
+                    let cred: Retained<NSURLCredential> = unsafe { msg_send![objc2::class!(NSURLCredential), credentialForTrust: trust] };
+                    handler.call((NSURLSessionAuthChallengeDisposition::UseCredential, Retained::as_ptr(&cred) as *mut NSURLCredential));
+                    return;
+                }
+            }
             if password_based && challenge.previousFailureCount() == 0 {
                 let host = space.host().to_string();
                 if let (Some(user), Some(pass)) = (run_prompt(&format!("Sign in to {host}"), "", false), run_prompt("Password", "", true)) {
@@ -358,11 +434,13 @@ define_class!(
 );
 
 impl NavDelegate {
-    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, download_msg: PointMsg, new_window: PointMsg, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, cert_error: ErrorFor, retry: PointMsg, download_msg: PointMsg, new_window: PointMsg, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavDelegateIvars {
             last_load,
             error_for,
             pending_error,
+            cert_error,
+            retry,
             download_dest: RefCell::new(None),
             download_msg,
             new_window,
@@ -381,6 +459,12 @@ impl NavDelegate {
         // www.google.com) while going Back. Showing an error here would hijack the
         // navigation (loading a stale error page), so ignore it.
         if error.code() == -999 {
+            return;
+        }
+        // Nor is WebKit's "frame load interrupted" (102): the navigation became a
+        // download, which is reported by its own toast. An error page here would
+        // replace the page the person was on, and cancels the download.
+        if error.code() == 102 && error.domain().to_string() == "WebKitErrorDomain" {
             return;
         }
         // If a newer navigation is already loading, this stale failure isn't a dead
@@ -612,14 +696,58 @@ fn failing_url(error: &NSError) -> Option<String> {
 }
 
 /// A short, Chrome-like name for a URL-loading error code.
+/// The link target of the certificate error page's "open anyway".
+const PROCEED_URL: &str = "herdr-proceed:";
+
+thread_local! {
+    /// Sites (`host:port`) the person chose to open despite a certificate this Mac
+    /// does not trust. Kept only while the app runs, as other browsers do.
+    static TRUSTED_SITES: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
+}
+
+/// An opaque `SecTrustRef` target, so messages that pass one are type-checked.
+#[repr(C)]
+struct SecTrust {
+    _private: [u8; 0],
+}
+// SAFETY: matches the `^{__SecTrust=}` encoding of `SecTrustRef`.
+unsafe impl objc2::RefEncode for SecTrust {
+    const ENCODING_REF: objc2::Encoding = objc2::Encoding::Pointer(&objc2::Encoding::Struct("__SecTrust", &[]));
+}
+
+/// The `host:port` an https address connects to, as a server-trust challenge names it.
+fn tls_site(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    // A bracketed IPv6 host keeps its colons; only a port after it counts.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, p),
+        _ => (authority, "443"),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Whether a failed load was refused for its certificate: expired, not yet valid,
+/// self-signed, or from an issuer this Mac does not know.
+fn is_cert_error(code: isize) -> bool {
+    (-1204..=-1201).contains(&code)
+}
+
 fn err_name(code: isize) -> &'static str {
     match code {
+        -1000 | -1002 => "ERR_INVALID_URL",
         -1001 => "ERR_TIMED_OUT",
         -1003 => "ERR_NAME_NOT_RESOLVED",
         -1004 => "ERR_CONNECTION_REFUSED",
         -1005 | -999 => "ERR_CONNECTION_RESET",
         -1009 => "ERR_INTERNET_DISCONNECTED",
-        -1200 | -1201 | -1202 => "ERR_SSL_PROTOCOL_ERROR",
+        -1200 => "ERR_SSL_PROTOCOL_ERROR",
+        -1201 | -1204 => "ERR_CERT_DATE_INVALID",
+        -1202 | -1203 => "ERR_CERT_AUTHORITY_INVALID",
         _ => "ERR_FAILED",
     }
 }
@@ -630,6 +758,7 @@ fn err_name(code: isize) -> &'static str {
 /// firewall, and DNS" line toggles a detail panel, like Chrome/Codex.
 fn error_html(host: &str, code: isize) -> String {
     let err = err_name(code);
+    let cert = is_cert_error(code);
     // The host comes from a URL, so escape it before interpolating into the page
     // (a malformed host like `a<b` would otherwise inject markup).
     let host = host
@@ -648,6 +777,23 @@ fn error_html(host: &str, code: isize) -> String {
     let accent = col("accent", "#61afef");
     let raised = col("raised", "#30343b");
     let border = col("border", "#ffffff24");
+    // A certificate problem is not a connection problem: say what it is and let
+    // the person open the site anyway (a local server with a self-signed
+    // certificate is the usual case).
+    let head = if cert {
+        format!(
+            r##"<h1>This connection is not private</h1>
+ <p>{host} sent a certificate this Mac does not trust. It may be a local server with a self-signed certificate, or someone may be reading what you send.</p>
+ <p style="margin-top:14px"><a href="{PROCEED_URL}">Open {host} anyway</a> (until herdr is closed)</p>"##
+        )
+    } else {
+        format!(
+            r##"<h1>This site can't be reached</h1>
+ <p>{host} could not be loaded</p>
+ <ul><li>Checking the connection</li>
+ <li><a onclick="var m=document.getElementById('more');m.style.display=m.style.display==='block'?'none':'block'">Checking the proxy, firewall, and DNS configuration</a></li></ul>"##
+        )
+    };
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -680,10 +826,7 @@ fn error_html(host: &str, code: isize) -> String {
   <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>
   <path d="M2 12h20"/>
   <path d="m4 4 16 16"/></svg>
- <h1>This site can't be reached</h1>
- <p>{host} could not be loaded</p>
- <ul><li>Checking the connection</li>
- <li><a onclick="var m=document.getElementById('more');m.style.display=m.style.display==='block'?'none':'block'">Checking the proxy, firewall, and DNS configuration</a></li></ul>
+ {head}
  <div class="code">{err}</div>
  <button class="btn" onclick="location.reload()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>Reload</button>
  <div id="more">
@@ -716,6 +859,10 @@ pub struct WebView {
     error_for: ErrorFor,
     /// A failed load queued by the delegate for `apply_pending_error` to show.
     pending_error: PendingError,
+    /// The address whose certificate error page is showing, shared with the delegate.
+    cert_error: ErrorFor,
+    /// An address the delegate wants loaded again, after "open anyway".
+    retry: PointMsg,
     /// The latest element posted by the page's "point" picker, drained by the window.
     point_msg: PointMsg,
     /// The latest favicon data URL the page posted, drained by the window.
@@ -772,6 +919,14 @@ impl WebView {
                 WKUserScriptInjectionTime::AtDocumentEnd,
                 true,
             );
+            // Let pages go full screen (a video's full-screen button does nothing otherwise).
+            // (`WKPreferences` isn't in the enabled objc2-web-kit features: send directly.)
+            let prefs: Retained<NSObject> = msg_send![&config, preferences];
+            let _: () = msg_send![&prefs, setElementFullscreenEnabled: true];
+            // A page may open a tab only from a click or key press, as in other
+            // browsers. macOS allows it any time by default, so a page that opens one
+            // while loading took the active tab and added another on every restore.
+            let _: () = msg_send![&prefs, setJavaScriptCanOpenWindowsAutomatically: false];
             let ucc = config.userContentController();
             ucc.addUserScript(&script);
             ucc.addUserScript(&fav_clear);
@@ -784,15 +939,14 @@ impl WebView {
             ucc.addScriptMessageHandler_name(handler, &NSString::from_str("herdrFind"));
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config)
         };
-        // Present as a current desktop browser so sites serve their modern,
-        // responsive layout (and don't fall back to an old/basic page). Also enable
+        // Present as desktop Safari, the browser this engine really is, so sites
+        // serve their modern, responsive layout. Claiming Chrome on WebKit makes
+        // Google answer searches with its "I'm not a robot" page. Also enable
         // two-finger back/forward swipes and the Web Inspector (Develop menu /
         // right-click → Inspect Element).
         unsafe {
-            webview.setCustomUserAgent(Some(&NSString::from_str(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
-                 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )));
+            let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+            webview.setCustomUserAgent(Some(&NSString::from_str(ua)));
             webview.setAllowsBackForwardNavigationGestures(true);
             webview.setInspectable(true);
         }
@@ -803,12 +957,14 @@ impl WebView {
         let last_load: LastLoad = Rc::new(RefCell::new(None));
         let error_for: ErrorFor = Rc::new(RefCell::new(None));
         let pending_error: PendingError = Rc::new(RefCell::new(None));
+        let cert_error: ErrorFor = Rc::new(RefCell::new(None));
+        let retry: PointMsg = Rc::new(RefCell::new(None));
         let download_msg: PointMsg = Rc::new(RefCell::new(None));
         let new_window_msg: PointMsg = Rc::new(RefCell::new(None));
         let blocked_msg: PointMsg = Rc::new(RefCell::new(None));
         let point_on: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let nav_delegate =
-            NavDelegate::new(mtm, last_load.clone(), error_for.clone(), pending_error.clone(), download_msg.clone(), new_window_msg.clone(), blocked_msg.clone(), point_on.clone());
+            NavDelegate::new(mtm, last_load.clone(), error_for.clone(), pending_error.clone(), cert_error.clone(), retry.clone(), download_msg.clone(), new_window_msg.clone(), blocked_msg.clone(), point_on.clone());
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
             webview.setUIDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
@@ -825,6 +981,8 @@ impl WebView {
             last_load,
             error_for,
             pending_error,
+            cert_error,
+            retry,
             point_msg,
             favicon_msg,
             find_msg,
@@ -1032,6 +1190,7 @@ impl WebView {
             || self.download_msg.borrow().is_some()
             || self.new_window_msg.borrow().is_some()
             || self.blocked_msg.borrow().is_some()
+            || self.retry.borrow().is_some()
     }
 
     /// Capture the visible page as a PNG and save it; returns the saved path.
@@ -1068,6 +1227,11 @@ impl WebView {
         eval_in_point_world(&self.webview, &js);
     }
 
+    /// Whether the picker has posted an element that was not taken yet.
+    pub fn has_point_message(&self) -> bool {
+        self.point_msg.borrow().is_some()
+    }
+
     /// Take the most recent element the picker posted, if any.
     pub fn take_point_message(&self) -> Option<String> {
         self.point_msg.borrow_mut().take()
@@ -1085,9 +1249,16 @@ impl WebView {
     /// Returns true if an error page was loaded. The error URL is the page's base
     /// URL, so its Reload button retries the origin.
     pub fn apply_pending_error(&self) -> bool {
+        // "Open anyway" on a certificate error page: load the address again, now
+        // that its site is trusted (not from inside the link's own callback).
+        if let Some(url) = self.retry.borrow_mut().take() {
+            self.load(&url);
+            return false;
+        }
         let Some((url, code)) = self.pending_error.borrow_mut().take() else {
             return false;
         };
+        self.cert_error.replace(is_cert_error(code).then(|| url.clone()));
         let host = {
             let after = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
             let h = after.split(['/', '?', '#']).next().unwrap_or(after);
@@ -1098,10 +1269,16 @@ impl WebView {
         // proper history entry for the failed URL (unlike `loadHTMLString`, which
         // corrupts the back/forward list), and its Reload retries that URL.
         unsafe {
-            if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(&url)) {
-                let req = NSURLRequest::requestWithURL(&nsurl);
-                let s = NSString::from_str(&html);
-                let _ = self.webview.loadSimulatedRequest_responseHTMLString(&req, &s);
+            let s = NSString::from_str(&html);
+            match NSURL::URLWithString(&NSString::from_str(&url)) {
+                Some(nsurl) => {
+                    let req = NSURLRequest::requestWithURL(&nsurl);
+                    let _ = self.webview.loadSimulatedRequest_responseHTMLString(&req, &s);
+                }
+                // An address that isn't a URL at all has nothing to retry: just show the page.
+                None => {
+                    let _ = self.webview.loadHTMLString_baseURL(&s, None);
+                }
             }
         }
         true
@@ -1115,9 +1292,17 @@ impl WebView {
         let s = NSString::from_str(url);
         // SAFETY: main thread; URL may be rejected (returns None) for bad input.
         unsafe {
-            if let Some(nsurl) = NSURL::URLWithString(&s) {
-                let req = NSURLRequest::requestWithURL(&nsurl);
-                let _ = self.webview.loadRequest(&req);
+            match NSURL::URLWithString(&s) {
+                Some(nsurl) => {
+                    let req = NSURLRequest::requestWithURL(&nsurl);
+                    let _ = self.webview.loadRequest(&req);
+                }
+                // Not a URL (e.g. a port that isn't a number): say so instead of
+                // leaving a blank page. NSURLErrorBadURL.
+                None => {
+                    self.error_for.replace(Some(url.to_owned()));
+                    self.pending_error.replace(Some((url.to_owned(), -1000)));
+                }
             }
         }
     }
