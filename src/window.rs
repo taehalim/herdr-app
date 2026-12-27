@@ -266,7 +266,6 @@ pub(crate) fn web_host_allowed(url: &str) -> bool {
 
 /// Decode a `data:image/…;base64,…` favicon URL into a gpui image. Returns `None`
 /// for formats gpui can't raster (e.g. SVG) so the tab keeps its globe.
-#[cfg(target_os = "macos")]
 fn decode_data_url_image(data_url: &str) -> Option<gpui::Image> {
     use base64::Engine;
     let rest = data_url.strip_prefix("data:")?;
@@ -303,7 +302,7 @@ fn image_from_favicon_bytes(bytes: Vec<u8>) -> Option<gpui::Image> {
 }
 
 /// Turn what the person typed in the address bar into a URL to load: a real
-/// address is navigated to (adding `https://` if it has no scheme); anything that
+/// address is navigated to (adding a scheme if it has none); anything that
 /// doesn't look like an address becomes a Google search.
 fn web_address(raw: &str) -> String {
     let raw = raw.trim();
@@ -312,16 +311,74 @@ fn web_address(raw: &str) -> String {
     }
     // The host is everything before the first path/query/fragment, minus any port.
     let host_port = raw.split(['/', '?', '#']).next().unwrap_or(raw);
-    let host = host_port.split(':').next().unwrap_or(host_port);
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
+    let local = web_host_is_local(host);
+    // `localhost:3000` is an address; `localhost:port` or `note: text` is not.
     let looks_like_url = !raw.contains(char::is_whitespace)
-        && (host.eq_ignore_ascii_case("localhost")
-            || host.parse::<std::net::IpAddr>().is_ok()
-            || host.rsplit('.').next().is_some_and(is_known_tld));
-    if looks_like_url {
-        format!("https://{raw}")
-    } else {
+        && port.chars().all(|c| c.is_ascii_digit())
+        && (local || host.parse::<std::net::IpAddr>().is_ok() || host.rsplit('.').next().is_some_and(is_known_tld));
+    if !looks_like_url {
         format!("https://www.google.com/search?q={}", encode_query(raw))
+    } else if local {
+        // Dev servers on this machine or network speak plain http: `localhost:3000`
+        // must not be tried over TLS (it fails with an error page).
+        format!("http://{raw}")
+    } else {
+        format!("https://{raw}")
     }
+}
+
+/// Whether a bare host names this machine or a private-network address, where a
+/// typed address without a scheme means plain http: `localhost`, `*.localhost`,
+/// loopback, private and link-local IPv4.
+fn web_host_is_local(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    h.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
+}
+
+/// A URL as the address bar shows it: escaped non-ASCII text (Korean, accents)
+/// reads as itself, while escaped ASCII such as `%20` or `%2F` stays escaped so
+/// the address keeps its meaning when it is edited and entered again.
+fn web_address_text(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let escaped = |i: usize| -> Option<u8> {
+        if bytes.get(i) != Some(&b'%') { return None; }
+        Some(hex(*bytes.get(i + 1)?)? << 4 | hex(*bytes.get(i + 2)?)?)
+    };
+    let mut out = String::with_capacity(url.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // A run of escaped non-ASCII bytes: show it as text when it is valid UTF-8.
+        let mut run = Vec::new();
+        let mut j = i;
+        while let Some(b) = escaped(j).filter(|b| *b >= 0x80) {
+            run.push(b);
+            j += 3;
+        }
+        match String::from_utf8(run) {
+            Ok(text) if !text.is_empty() && !text.chars().any(char::is_control) => {
+                out.push_str(&text);
+                i = j;
+            }
+            _ => {
+                let end = (i + 1..=bytes.len()).find(|e| url.is_char_boundary(*e)).unwrap_or(bytes.len());
+                out.push_str(&url[i..end]);
+                i = end;
+            }
+        }
+    }
+    out
+}
+
+/// The text the address bar offers for a visited URL: the scheme and a leading
+/// `www.` are implied while typing.
+fn web_bare_url(url: &str) -> &str {
+    let d = url.trim_start_matches("https://").trim_start_matches("http://");
+    d.strip_prefix("www.").unwrap_or(d)
 }
 
 /// Whether `tld` is a top-level domain we recognise, so a dotted single token
@@ -916,6 +973,8 @@ pub struct AppWindow {
     web_active: HashMap<String, String>,
     /// Horizontal scroll state for each pane's tab strip (for overflow counts).
     web_tab_scroll: HashMap<String, ScrollHandle>,
+    /// How many frames in a row the active tab still had to be scrolled into view.
+    web_scroll_tries: HashMap<String, u8>,
     /// The active tab last scrolled into view per pane, so we only auto-scroll the
     /// strip when the active tab actually changes (not on every frame).
     web_scrolled: HashMap<String, String>,
@@ -957,6 +1016,33 @@ pub struct AppWindow {
     web_allow_input: Option<Entity<InputState>>,
     /// Tabs whose "point at an element" picker is currently active.
     web_point: HashSet<String>,
+    /// The zoom chosen for each site (host), kept across restarts. Sites at 100%
+    /// are not listed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_zoom_by_host: HashMap<String, f64>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_zoom_loaded: bool,
+    /// Windows that pages opened, each waiting to become the page of its new tab.
+    #[cfg(target_os = "macos")]
+    web_adopt: HashMap<String, crate::webview::Parts>,
+    /// The text field of a page's `prompt()` dialog, by tab.
+    web_dialog_inputs: HashMap<String, Entity<InputState>>,
+    /// The password field of a site's sign-in request, by tab.
+    web_dialog_secrets: HashMap<String, Entity<InputState>>,
+    /// Tabs brought back from the last session whose page the person has not
+    /// sent anywhere yet. Their pages may not open windows without a click: a
+    /// page that opens one as it loads would add a tab on every restart.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_restored: HashSet<String>,
+    /// Sites that may open windows without a click (shared `web.popups`), loaded
+    /// on first use.
+    web_popup_hosts: Option<HashSet<String>>,
+    /// Sites already named in a "pop-up blocked" notice since herdr started.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_popup_told: HashSet<String>,
+    /// Whether the loop that waits for a picked element is running.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_point_poll: bool,
     /// A grabbed element waiting for the person to choose which agent gets it.
     web_point_pick: Option<WebPointPick>,
     /// Last measured window bounds of each tab's Point button, to anchor its picker.
@@ -969,6 +1055,12 @@ pub struct AppWindow {
     /// A web tab whose address bar should grab focus (select-all) on the next
     /// render — set when a new/reopened tab is created so the person can type.
     web_focus_addr: Option<String>,
+    /// A browser tab whose page should take the keyboard on the next render (its
+    /// native view may not exist until then): after Enter in the address bar, or
+    /// when the focused tab or find bar goes away. Without it the keyboard falls
+    /// back to a terminal, and the browser shortcuts hit the app instead (⌘W
+    /// would close the whole tab, not the page).
+    web_focus_page: Option<String>,
     /// Whether the saved browser session has been restored yet (once, after the
     /// layout model with its tab ids is loaded).
     web_session_restored: bool,
@@ -1031,6 +1123,7 @@ impl AppWindow {
             web_tabs: HashMap::new(),
             web_active: HashMap::new(),
             web_tab_scroll: HashMap::new(),
+            web_scroll_tries: HashMap::new(),
             web_scrolled: HashMap::new(),
             web_tab_menu: None,
             web_pill_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -1047,11 +1140,22 @@ impl AppWindow {
             web_allow_open: None,
             web_allow_input: None,
             web_point: HashSet::new(),
+            web_zoom_by_host: HashMap::new(),
+            web_zoom_loaded: false,
+            #[cfg(target_os = "macos")]
+            web_adopt: HashMap::new(),
+            web_dialog_inputs: HashMap::new(),
+            web_dialog_secrets: HashMap::new(),
+            web_restored: HashSet::new(),
+            web_popup_hosts: None,
+            web_popup_told: HashSet::new(),
+            web_point_poll: false,
             web_point_pick: None,
             web_point_bounds: Rc::new(RefCell::new(HashMap::new())),
             web_favicons: HashMap::new(),
             web_closed: HashMap::new(),
             web_focus_addr: None,
+            web_focus_page: None,
             web_session_restored: false,
             web_session_cache: None,
             web_session_saved_at: None,
@@ -3998,6 +4102,9 @@ impl AppWindow {
     #[cfg(target_os = "macos")]
     fn web_nav(&mut self, id: &str, act: NavAct, cx: &mut Context<Self>) {
         if let Some(wv) = self.webviews.get(id) {
+            if !matches!(act, NavAct::Stop) {
+                self.web_restored.remove(id);
+            }
             match act {
                 NavAct::Back => wv.back(),
                 NavAct::Forward => wv.forward(),
@@ -4043,8 +4150,56 @@ impl AppWindow {
         self.open_overlay(crate::mods::new_overlay_id(), json!({"kind":"toast","notification":{"title":"Blocked","body":format!("{host} is not in your allowed sites."),"level":"error"}}), window, cx);
     }
 
+    /// Load the zoom remembered for each site once from shared.json.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn ensure_web_zoom(&mut self) {
+        if self.web_zoom_loaded {
+            return;
+        }
+        self.web_zoom_loaded = true;
+        if let Some(Value::Object(saved)) = crate::mods::shared("web.zoom") {
+            self.web_zoom_by_host = saved.iter().filter_map(|(h, z)| Some((h.clone(), z.as_f64()?))).collect();
+        }
+    }
+
+    /// The sites allowed to open windows without a click, loaded once from shared.json.
+    fn web_popups(&mut self) -> &mut HashSet<String> {
+        self.web_popup_hosts.get_or_insert_with(|| {
+            crate::mods::shared("web.popups")
+                .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Allow or stop pop-ups for a site, and remember the choice.
+    fn set_web_popups(&mut self, host: &str, allow: bool) {
+        let hosts = self.web_popups();
+        if allow {
+            hosts.insert(host.to_owned());
+        } else {
+            hosts.remove(host);
+        }
+        let mut saved: Vec<String> = hosts.iter().cloned().collect();
+        saved.sort();
+        crate::mods::set_shared("web.popups".to_string(), json!(saved));
+    }
+
+    /// Answer the JavaScript dialog a tab's page is waiting on.
+    fn answer_web_dialog(&mut self, id: &str, ok: bool, cx: &mut Context<Self>) {
+        let text = self.web_dialog_inputs.remove(id).map(|input| input.read(cx).value().to_string());
+        let secret = self.web_dialog_secrets.remove(id).map(|input| input.read(cx).value().to_string());
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.webviews.get(id) {
+            wv.answer_dialog(ok, text.as_deref(), secret.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (ok, text, secret);
+        self.web_focus_page = Some(id.to_string());
+        cx.notify();
+    }
+
     /// Zoom a tab's page in/out/reset.
-    fn web_zoom(&self, tab: &str, op: ZoomOp) {
+    fn web_zoom(&mut self, tab: &str, op: ZoomOp) {
         #[cfg(target_os = "macos")]
         if let Some(wv) = self.webviews.get(tab) {
             let z = match op {
@@ -4053,6 +4208,20 @@ impl AppWindow {
                 ZoomOp::Reset => 1.0,
             };
             wv.set_zoom(z);
+            // Remember it for the site, as other browsers do: it comes back after
+            // a restart and in the site's other tabs, and stays off other sites.
+            let (z, host) = (wv.zoom(), wv.current_url().and_then(|u| web_host(&u)));
+            if let Some(host) = host {
+                self.ensure_web_zoom();
+                if (z - 1.0).abs() < 0.005 {
+                    self.web_zoom_by_host.remove(&host);
+                } else {
+                    self.web_zoom_by_host.insert(host, z);
+                }
+                let saved: serde_json::Map<String, Value> =
+                    self.web_zoom_by_host.iter().map(|(h, z)| (h.clone(), json!((z * 100.0).round() / 100.0))).collect();
+                crate::mods::set_shared("web.zoom".to_string(), Value::Object(saved));
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (tab, op);
@@ -4060,6 +4229,24 @@ impl AppWindow {
 
     /// Give the web pane GPUI keyboard focus, so Esc reaches its `WebEscape`
     /// handler instead of the native page. `id` may be a tab id or a pane id.
+    /// Give the keyboard to a browser tab's page, or to its pane while the tab
+    /// has no page yet (the start screen), so browser shortcuts keep working.
+    fn focus_web_page(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.webviews.get(id) {
+            let fh = gpui::Focusable::focus_handle(&wv.element(), cx);
+            fh.focus(window, cx);
+            return;
+        }
+        self.focus_web_pane(id, window, cx);
+    }
+
+    /// Whether the keyboard is inside this browser pane (its page, address bar,
+    /// find bar or the pane itself).
+    fn web_pane_has_focus(&self, pane: &str, window: &Window, cx: &App) -> bool {
+        self.web_pane_focus.get(pane).is_some_and(|fh| fh.contains_focused(window, cx))
+    }
+
     fn focus_web_pane(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let pane = id.split('#').next().unwrap_or(id);
         if let Some(fh) = self.web_pane_focus.get(pane) {
@@ -4136,13 +4323,24 @@ impl AppWindow {
     /// `drain_web_point` (which runs in render, where the window is available)
     /// can pick up a posted selection shortly after the user clicks an element.
     #[cfg(target_os = "macos")]
-    fn poll_web_point(&self, cx: &mut Context<Self>) {
+    fn poll_web_point(&mut self, cx: &mut Context<Self>) {
+        // One loop serves every picking tab: turning Point off and on again must
+        // not leave a second one running.
+        if self.web_point_poll {
+            return;
+        }
+        self.web_point_poll = true;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
                 let keep = this.update(cx, |this, cx| {
-                    cx.notify();
-                    !this.web_point.is_empty()
+                    // Redraw only when a page has something to hand over, not seven
+                    // times a second for as long as Point is left on.
+                    if this.web_point.iter().any(|id| this.webviews.get(id).is_some_and(|wv| wv.has_point_message())) {
+                        cx.notify();
+                    }
+                    this.web_point_poll = !this.web_point.is_empty();
+                    this.web_point_poll
                 });
                 if !matches!(keep, Ok(true)) {
                     break;
@@ -4224,21 +4422,107 @@ impl AppWindow {
             self.web_blocked_toast(&url, window, cx);
         }
         // New-window requests (target=_blank / window.open) → open a new browser tab.
-        let news: Vec<(String, String)> = self
+        let news: Vec<(String, crate::webview::NewWindow)> = self
             .webviews
             .iter()
-            .filter_map(|(id, wv)| wv.take_new_window().map(|u| (id.clone(), u)))
+            .flat_map(|(id, wv)| wv.take_new_windows().into_iter().map(move |new| (id.clone(), new)))
             .collect();
-        for (id, url) in news {
-            if !web_host_allowed(&url) {
-                self.web_blocked_toast(&url, window, cx);
+        for (id, new) in news {
+            if !web_host_allowed(&new.url) {
+                self.web_blocked_toast(&new.url, window, cx);
                 continue;
             }
             let pane = id.split('#').next().unwrap_or(&id).to_string();
             self.run("web.tab.new", json!({ "pane": pane }), window, cx);
-            // Navigate the *new* (now active) tab, not the pane's first tab.
+            // The *new* (now active) tab, not the pane's first tab.
             let active = self.web_active.get(&pane).cloned().unwrap_or_else(|| pane.clone());
-            self.run("web.go", json!({ "id": active, "url": url }), window, cx);
+            match new.view {
+                None => self.run("web.go", json!({ "id": active, "url": new.url }), window, cx),
+                // The page's own window: it is already loading, so the tab takes it
+                // as it is (see `ensure_webviews`) instead of loading the address
+                // again in a page that the opener could not talk to.
+                Some(parts) => {
+                    let url = if new.url.trim().is_empty() { "about:blank".to_owned() } else { new.url };
+                    self.web_urls.borrow_mut().insert(active.clone(), url);
+                    if self.web_focus_addr.as_deref() == Some(active.as_str()) {
+                        self.web_focus_addr = None;
+                    }
+                    self.web_adopt.insert(active, parts);
+                    self.nudge_webview_present(cx);
+                }
+            }
+        }
+        // A window its own page closed (`window.close()`, as sign-in pop-ups do
+        // when they are done) closes its tab.
+        let closed: Vec<String> = self.webviews.iter().filter(|(_, wv)| wv.take_closed()).map(|(id, _)| id.clone()).collect();
+        for tab in closed {
+            let pane = tab.split('#').next().unwrap_or(&tab).to_string();
+            self.run("web.tab.close", json!({ "pane": pane, "tab": tab }), window, cx);
+        }
+        // A pop-up refused because no click asked for it: say so once per site,
+        // and where to allow it.
+        let refused: Vec<String> = self
+            .webviews
+            .iter()
+            .filter_map(|(id, wv)| {
+                let host = wv.take_popup_blocked().and_then(|_| wv.current_url()).and_then(|u| web_host(&u))?;
+                // (A restored tab's pop-up is held back even for an allowed site:
+                // nothing for the person to change.)
+                (!self.web_restored.contains(id)).then_some(host)
+            })
+            .collect();
+        for host in refused {
+            if self.web_popup_told.insert(host.clone()) {
+                let body = format!("{host} tried to open a window. To let it, choose \u{22ef} \u{2192} Allow pop-ups.");
+                self.open_overlay(crate::mods::new_overlay_id(), json!({"kind":"toast","notification":{"title":"Pop-up blocked","body":body,"level":"info"}}), window, cx);
+            }
+        }
+        let webviews = &self.webviews;
+        self.web_dialog_inputs.retain(|id, _| webviews.get(id).is_some_and(|wv| wv.dialog().is_some()));
+        self.web_dialog_secrets.retain(|id, _| webviews.get(id).is_some_and(|wv| wv.dialog().is_some()));
+        // A page's `prompt()` needs a text field, and a site's sign-in request a
+        // user name and a password field; make them when the dialog arrives and
+        // put the caret in the first when its tab is the one showing.
+        use crate::webview::DialogKind;
+        let asking: Vec<(String, Option<(DialogKind, String)>)> = self
+            .webviews
+            .iter()
+            .filter(|(_, wv)| wv.take_dialog_fresh())
+            .map(|(id, wv)| (id.clone(), wv.dialog().filter(|d| matches!(d.0, DialogKind::Prompt | DialogKind::Auth)).map(|d| (d.0, d.2))))
+            .collect();
+        for (id, fields) in asking {
+            self.web_dialog_inputs.remove(&id);
+            self.web_dialog_secrets.remove(&id);
+            if let Some((kind, default)) = fields {
+                let mut field = |default: String, masked: bool, placeholder: &'static str| {
+                    let state = cx.new(|cx| {
+                        let mut s = InputState::new(window, cx).masked(masked).placeholder(placeholder);
+                        s.set_editor_style(web_input_style());
+                        s.set_value(default, window, cx);
+                        s
+                    });
+                    let did = id.clone();
+                    cx.subscribe_in(&state, window, move |this, _input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.answer_web_dialog(&did, true, cx);
+                        }
+                    })
+                    .detach();
+                    state
+                };
+                let auth = kind == DialogKind::Auth;
+                let state = field(default, false, if auth { "User name" } else { "" });
+                if auth {
+                    let secret = field(String::new(), true, "Password");
+                    self.web_dialog_secrets.insert(id.clone(), secret);
+                }
+                let pane = id.split('#').next().unwrap_or(&id).to_string();
+                if self.web_active.get(&pane).map_or(pane == id, |active| *active == id) {
+                    state.update(cx, |s, cx| { s.focus(window, cx); s.select_all(window, cx); });
+                }
+                self.web_dialog_inputs.insert(id, state);
+            }
+            cx.notify();
         }
         // Point selections, for tabs with the picker active.
         let hits: Vec<(String, String)> = self
@@ -4286,7 +4570,6 @@ impl AppWindow {
     }
 
     /// Insert a grabbed element into one agent's input (unsent) and confirm.
-    #[cfg(target_os = "macos")]
     fn send_point_to(&mut self, addr: &str, msg: &str, label: &str, window: &mut Window, cx: &mut Context<Self>) {
         // Without bracketed paste the element's newlines would be typed as Enter,
         // sending page text line by line: copy it instead.
@@ -4346,49 +4629,96 @@ impl AppWindow {
     /// panel: reveal it, select the browser pane, and navigate. Falls back to a
     /// new web tab if the layout has no browser pane.
     fn open_in_browser_panel(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let web_id = self
-            .shown_chrome()
-            .walk()
-            .into_iter()
-            .find(|n| matches!(n.content(), Some(Content::Web { .. })))
-            .map(|n| n.id.clone());
-        match web_id {
-            Some(node_id) => {
-                // layout.select targets the raw layout node; the browser state is
-                // keyed per active tab, so load into that scoped pane's active tab —
-                // opening one if the pane is on its empty landing.
+        match self.web_blocks().into_iter().next() {
+            Some((node_id, _, in_layout)) => {
+                // The browser state is keyed per active tab, so load into that scoped
+                // pane: a new browser tab, so the page being read stays open.
                 let pane = self.web_pane_scope(&node_id);
-                let tab = self.web_tab_for(&pane, window, cx);
-                self.run_as("layout.select", json!({ "stack": "panel-body", "child": node_id }), true, window, cx);
-                self.run_as("layout.show", json!({ "id": "panel" }), true, window, cx);
+                let tab = self.web_blank_tab(&pane, window, cx);
+                if in_layout {
+                    // layout.select targets the raw layout node.
+                    self.run_as("layout.select", json!({ "stack": "panel-body", "child": node_id }), true, window, cx);
+                    self.run_as("layout.show", json!({ "id": "panel" }), true, window, cx);
+                }
                 self.run_as("web.go", json!({ "id": tab, "url": url }), true, window, cx);
             }
             None => {
-                // No browser pane in this layout (unusual) — fall back to a new tab.
-                let _ = self.new_web_tab(None, "", url);
+                // No browser on screen (the shipped layouts have no browser panel):
+                // open one as a tab of the space, which loads `url` as its first tab.
+                if let Err(e) = self.new_web_tab(None, "", url) {
+                    self.fail(e);
+                }
             }
         }
     }
 
     /// Scroll each pane's tab strip to bring its active tab into view, but only
     /// when the active tab changed (so manual scrolling isn't fought each frame).
-    fn sync_web_tab_scroll(&mut self) {
+    fn sync_web_tab_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let updates: Vec<(String, String, usize)> = self
             .web_tabs
             .iter()
             .filter_map(|(pane, tabs)| {
                 let active = self.web_active.get(pane)?;
-                if self.web_scrolled.get(pane) == Some(active) {
+                let idx = tabs.iter().position(|t| t == active)?;
+                // Also when the active tab's own width or the strip's changes (its
+                // title arrived, the panel was resized): either can push it back
+                // under a pill without the active tab changing. So can another
+                // tab's width (titles arrive one by one after a restore), which
+                // moves the active tab without resizing it: watch its place too.
+                let h = self.web_tab_scroll.get(pane)?;
+                let (x, w) = h
+                    .bounds_for_item(idx)
+                    .map_or((0.0, 0.0), |b| (f32::from(b.origin.x).round(), f32::from(b.size.width).round()));
+                let key = format!("{active}|{x}|{w}|{}", f32::from(h.bounds().size.width).round());
+                if self.web_scrolled.get(pane) == Some(&key) {
                     return None;
                 }
-                let idx = tabs.iter().position(|t| t == active)?;
-                Some((pane.clone(), active.clone(), idx))
+                Some((pane.clone(), key, idx))
             })
             .collect();
         for (pane, active, idx) in updates {
-            if let Some(h) = self.web_tab_scroll.get(&pane) {
+            let count = self.web_tabs.get(&pane).map_or(0, Vec::len);
+            let Some(h) = self.web_tab_scroll.get(&pane) else { continue };
+            let (vp, max) = (h.bounds(), h.max_offset());
+            // A tab made this frame has no measured bounds yet: try again next frame.
+            let Some(b) = h.bounds_for_item(idx).filter(|_| vp.size.width > px(1.0)) else {
                 h.scroll_to_item(idx);
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                continue;
+            };
+            // The "N more" pills cover the strip's edges whenever tabs are hidden on
+            // that side, so "in view" means clear of them: scrolling the active tab
+            // only to the edge leaves it (and its close button) under a pill.
+            let pad = settings::z(52.0);
+            let (pad_l, pad_r) = (if idx > 0 { pad } else { px(0.0) }, if idx + 1 < count { pad } else { px(0.0) });
+            let was = h.offset();
+            let mut off = was;
+            if max.x > px(0.0) || b.origin.x + b.size.width > vp.origin.x + vp.size.width {
+                let right = b.origin.x + b.size.width + off.x;
+                let limit = vp.origin.x + vp.size.width - pad_r;
+                if right > limit {
+                    off.x -= right - limit;
+                }
+                let left = b.origin.x + off.x;
+                let limit = vp.origin.x + pad_l;
+                if left < limit {
+                    off.x += limit - left;
+                }
+                if off.x > px(0.0) {
+                    off.x = px(0.0);
+                }
+                h.set_offset(off);
             }
+            // The strip's measurements are the previous frame's: a tab added just
+            // now widens it, so check once more before calling the tab shown.
+            let tries = self.web_scroll_tries.entry(pane.clone()).or_insert(0);
+            if (off.x - was.x).abs() > px(0.5) && *tries < 4 {
+                *tries += 1;
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                continue;
+            }
+            self.web_scroll_tries.remove(&pane);
             self.web_scrolled.insert(pane, active);
         }
     }
@@ -4418,9 +4748,11 @@ impl AppWindow {
         // Only a blank tab (no URL) in a browser pane that's on screen shows the
         // dev-server cards, so only scan then.
         let urls = self.web_urls.borrow();
+        let center = self.model.active_tab().map(|t| t.root.panes()).unwrap_or_default();
         self.shown_chrome()
             .visible_blocks()
             .into_iter()
+            .chain(center)
             .filter(|n| matches!(n.content(), Some(Content::Web { .. })))
             .filter_map(|n| self.web_active.get(&self.web_pane_scope(&n.id)))
             .any(|tab| urls.get(tab).map(|u| u.trim().is_empty()).unwrap_or(true))
@@ -4543,6 +4875,9 @@ impl AppWindow {
                     };
                     if !url.trim().is_empty() {
                         self.web_urls.borrow_mut().insert(tid.clone(), url.clone());
+                        self.web_restored.insert(tid.clone());
+                        // Reopening a saved tab is not another visit to its page.
+                        self.web_history_seen.insert(tid.clone(), url.clone());
                     }
                     tab_ids.push(tid);
                 }
@@ -4570,17 +4905,23 @@ impl AppWindow {
             if !pane.contains('@') {
                 continue; // only per-tab browsers are session-scoped.
             }
+            // A window a page opened empty and wrote into has no address to come
+            // back to: it is left out.
+            #[cfg(target_os = "macos")]
+            let tabs: Vec<&String> = tabs.iter().filter(|t| !self.webviews.get(*t).is_some_and(|wv| wv.is_blank_window())).collect();
+            #[cfg(not(target_os = "macos"))]
+            let tabs: Vec<&String> = tabs.iter().collect();
             let urls: Vec<String> = tabs.iter().map(|t| {
                 #[cfg(target_os = "macos")]
-                let live = self.webviews.get(t).and_then(|wv| wv.current_url());
+                let live = self.webviews.get(*t).and_then(|wv| wv.current_url());
                 #[cfg(not(target_os = "macos"))]
                 let live: Option<String> = None;
-                live.or_else(|| self.web_urls.borrow().get(t).cloned()).unwrap_or_default()
+                live.or_else(|| self.web_urls.borrow().get(*t).cloned()).unwrap_or_default()
             }).collect();
             if urls.iter().all(|u| u.trim().is_empty()) {
                 continue;
             }
-            let active = self.web_active.get(pane).and_then(|a| tabs.iter().position(|t| t == a)).unwrap_or(0);
+            let active = self.web_active.get(pane).and_then(|a| tabs.iter().position(|t| *t == a)).unwrap_or(0);
             session.insert(pane.clone(), json!({ "urls": urls, "active": active }));
         }
         let val = Value::Object(session);
@@ -4628,6 +4969,18 @@ impl AppWindow {
             .map(|(h, d)| (h.clone(), Value::String(d.clone())))
             .collect();
         crate::mods::set_shared("web.favicons".to_string(), Value::Object(obj));
+    }
+
+    /// Forget every visited page, its icon and the closed tabs that could be
+    /// reopened: what "Clear browsing data" promises beyond cookies and caches.
+    fn clear_web_history(&mut self) {
+        self.web_history_loaded = true;
+        self.web_history.clear();
+        self.web_favicon_img.clear();
+        self.web_favicon_data.clear();
+        self.web_closed.clear();
+        crate::mods::set_shared("web.history".to_string(), Value::Array(Vec::new()));
+        crate::mods::set_shared("web.favicons".to_string(), Value::Object(Default::default()));
     }
 
     /// Record a visit (http/https only): bump an existing entry or add a new one,
@@ -4678,23 +5031,63 @@ impl AppWindow {
         matches.into_iter().take(8).map(|(_, e)| e.clone()).collect()
     }
 
-    fn ensure_web_tabs(&mut self) {
-        self.restore_web_session();
-        let panes: Vec<String> = self
+    /// Every browser block on screen, as `(node id, block url, in the layout)`:
+    /// the layout's own (a side panel) first, then any in the active center tab
+    /// (a browser opened as a tab, where the layout has no browser block).
+    fn web_blocks(&self) -> Vec<(String, String, bool)> {
+        let mut out: Vec<(String, String, bool)> = self
             .shown_chrome()
             .walk()
             .into_iter()
-            .filter(|n| matches!(n.content(), Some(Content::Web { .. })))
-            .map(|n| self.web_pane_scope(&n.id))
+            .filter_map(|n| match n.content() {
+                Some(Content::Web { url }) => Some((n.id.clone(), url.clone(), true)),
+                _ => None,
+            })
             .collect();
-        for p in panes {
-            // No auto-created tab: a fresh pane starts with none and shows the start
-            // page as the panel's landing (not a "New Tab" tab). A tab appears when
-            // the person opens a URL, a server card, or presses ⌘T / "+".
+        if let Some(tab) = self.model.active_tab() {
+            for p in tab.root.panes() {
+                if let Some(Content::Web { url }) = p.content()
+                    && !out.iter().any(|(id, ..)| *id == p.id)
+                {
+                    out.push((p.id.clone(), url.clone(), false));
+                }
+            }
+        }
+        out
+    }
+
+    fn ensure_web_tabs(&mut self) {
+        self.restore_web_session();
+        for (node, url, in_layout) in self.web_blocks() {
+            let p = self.web_pane_scope(&node);
+            // A browser opened as a center tab starts on the URL it was opened
+            // with: its first tab is the pane itself, which loads the block URL.
+            if !in_layout && !url.trim().is_empty() && !self.web_tabs.contains_key(&p) {
+                self.web_tabs.insert(p.clone(), vec![p.clone()]);
+                self.web_active.insert(p.clone(), p.clone());
+            }
+            // No auto-created tab otherwise: a fresh pane starts with none and shows
+            // the start page as the panel's landing (not a "New Tab" tab). A tab
+            // appears when the person opens a URL, a server card, or presses ⌘T / "+".
             self.web_tabs.entry(p.clone()).or_default();
             self.web_tab_scroll.entry(p.clone()).or_insert_with(ScrollHandle::new);
         }
         self.prune_dead_web_panes();
+    }
+
+    /// A tab of the pane to load a newly opened page into: its active tab when
+    /// that one is still on the start screen, else a new tab.
+    fn web_blank_tab(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+        self.ensure_web_tabs();
+        if let Some(t) = self.web_active.get(pane).cloned()
+            && self.web_tabs.get(pane).is_some_and(|l| l.contains(&t))
+            && t != pane
+            && self.web_urls.borrow().get(&t).is_none_or(|u| u.trim().is_empty())
+        {
+            return t;
+        }
+        self.run("web.tab.new", json!({ "pane": pane }), window, cx);
+        self.web_active.get(pane).cloned().unwrap_or_else(|| pane.to_string())
     }
 
     /// The pane's active browser tab, creating one if it has none — so opening a URL
@@ -4722,6 +5115,11 @@ impl AppWindow {
     fn drop_web_tab_state(&mut self, tab: &str) {
         #[cfg(target_os = "macos")]
         self.webviews.remove(tab);
+        #[cfg(target_os = "macos")]
+        self.web_adopt.remove(tab);
+        self.web_dialog_inputs.remove(tab);
+        self.web_dialog_secrets.remove(tab);
+        self.web_restored.remove(tab);
         self.web_inputs.remove(tab);
         self.web_urls.borrow_mut().remove(tab);
         self.web_favicons.remove(tab);
@@ -4775,20 +5173,15 @@ impl AppWindow {
     /// pane's own id is only its first tab, so defaulting to it navigated the
     /// wrong, hidden tab.)
     fn shown_web_tab(&self) -> Option<String> {
-        let node = self
-            .shown_chrome()
-            .walk()
-            .into_iter()
-            .find(|n| matches!(n.content(), Some(Content::Web { .. })))?;
-        let pane = self.web_pane_scope(&node.id);
+        let (node, ..) = self.web_blocks().into_iter().next()?;
+        let pane = self.web_pane_scope(&node);
         Some(self.web_active.get(&pane).cloned().unwrap_or(pane))
     }
 
     fn web_tab_targets(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        for n in self.shown_chrome().walk() {
-            let Some(Content::Web { url }) = n.content() else { continue };
-            let pane = self.web_pane_scope(&n.id);
+        for (node, url, _) in self.web_blocks() {
+            let pane = self.web_pane_scope(&node);
             for tab in self.web_tabs.get(&pane).cloned().unwrap_or_default() {
                 let base = if tab == pane { url.clone() } else { String::new() };
                 let eff = self.web_urls.borrow().get(&tab).cloned().unwrap_or(base);
@@ -4806,10 +5199,16 @@ impl AppWindow {
         self.ensure_web_tabs();
         let mut created = false;
         for (id, url) in self.web_tab_targets() {
-            if !url.trim().is_empty()
-                && !self.webviews.contains_key(&id)
-                && let Some(wv) = crate::webview::WebView::new(window, cx, &url)
-            {
+            if url.trim().is_empty() || self.webviews.contains_key(&id) {
+                continue;
+            }
+            // A tab for a window a page opened shows that window; any other tab
+            // loads its address in a page of its own.
+            let wv = match self.web_adopt.remove(&id) {
+                Some(parts) => crate::webview::WebView::adopt(parts, window, cx),
+                None => crate::webview::WebView::new(window, cx, &url),
+            };
+            if let Some(wv) = wv {
                 // Let the browser shortcuts fire before the native page eats the key.
                 let el = wv.element();
                 el.reserve_action::<WebFocusAddress>();
@@ -4864,15 +5263,26 @@ impl AppWindow {
                             .filter(|_| this.web_sugg_open.as_deref() == Some(pane.as_str()))
                             .and_then(|i| this.web_sugg.get(i))
                             .map(|e| e.url.clone())
-                            .unwrap_or_else(|| input.read(cx).value().to_string());
+                            .unwrap_or_else(|| {
+                                // The inline completion shows a visited page without
+                                // its scheme: go to that page as it was visited, so an
+                                // http dev server isn't retried over https.
+                                let typed = input.read(cx).value().to_string();
+                                let t = typed.trim();
+                                this.web_sugg
+                                    .iter()
+                                    .find(|e| this.web_sugg_open.as_deref() == Some(pane.as_str()) && (web_bare_url(&e.url) == t || e.url.split_once("://").is_some_and(|(_, r)| r == t)))
+                                    .map(|e| e.url.clone())
+                                    .unwrap_or(typed)
+                            });
                         this.web_sugg_open = None;
                         this.web_sugg_sel = None;
                         this.web_addr_typed.remove(&pane);
                         if !url.trim().is_empty() {
                             this.run("web.go", json!({ "id": pane, "url": url }), window, cx);
-                            // Drop the caret out of the bar after navigating, so it
-                            // stops blinking and the page can take over.
-                            input.update(cx, |state, cx| state.blur(window, cx));
+                            // Move the keyboard from the bar to the page once it exists
+                            // (blurring alone hands it to a terminal instead).
+                            this.web_focus_page = Some(pane.clone());
                         }
                     }
                     InputEvent::Change => {
@@ -5339,13 +5749,15 @@ impl AppWindow {
                 self.answer(r);
             }
             "web.open" => {
+                // The prompt starts as "https://": submitting it untouched is no address.
                 let raw = Self::arg(a, "url")
                     .or_else(|| Self::arg(a, "name"))
                     .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or("https://herdr.dev");
-                // A bare host typed into the prompt gets a scheme so WKWebView loads it.
-                let url = if raw.contains("://") { raw.to_owned() } else { format!("https://{raw}") };
+                    .filter(|u| !u.is_empty() && !matches!(*u, "https://" | "http://"));
+                let Some(raw) = raw else { return self.fail("web.open needs a url") };
+                // The same rules as the address bar: a bare host gets a scheme, and
+                // anything that isn't an address is searched for.
+                let url = web_address(raw);
                 if !web_host_allowed(&url) {
                     self.web_blocked_toast(&url, window, cx);
                     return;
@@ -5374,6 +5786,13 @@ impl AppWindow {
                 // creation on the next render; if the view already exists, load
                 // now so the change is immediate.
                 self.web_urls.borrow_mut().insert(id.clone(), url.clone());
+                self.web_restored.remove(&id);
+                // A tab made just to load this page (a link opened in a new tab, a
+                // reopened tab) must not come up with an empty, focused address bar:
+                // a focused bar is left alone by the live-URL sync, so it would stay blank.
+                if self.web_focus_addr.as_deref() == Some(id.as_str()) {
+                    self.web_focus_addr = None;
+                }
                 // Show the resolved address in the bar (what the person typed may
                 // have been a bare host or a search term).
                 if let Some(state) = self.web_inputs.get(&id) {
@@ -5414,9 +5833,14 @@ impl AppWindow {
                     return self.fail("web.tab.select needs pane and tab");
                 };
                 if self.web_tabs.get(&pane).is_some_and(|t| t.contains(&tab)) {
+                    if self.web_pane_has_focus(&pane, window, cx) {
+                        self.web_focus_page = Some(tab.clone());
+                    }
                     self.web_active.insert(pane, tab);
                     self.close_web_menus();
                     cx.notify();
+                } else {
+                    return self.fail(format!("no browser tab {tab:?} in pane {pane:?}"));
                 }
             }
             "web.tab.close" => {
@@ -5425,12 +5849,18 @@ impl AppWindow {
                 };
                 self.ensure_web_tabs();
                 let Some(i) = self.web_tabs.get(&pane).and_then(|l| l.iter().position(|t| *t == tab)) else {
-                    return;
+                    return self.fail(format!("no browser tab {tab:?} in pane {pane:?}"));
                 };
+                let had_focus = self.web_pane_has_focus(&pane, window, cx);
                 // Remember where the tab was, so ⌘⇧T can reopen it there (skip the
                 // empty start screen — nothing to restore). Cap the stack so it
                 // doesn't grow without bound over a long session.
-                let closed_url = self.web_urls.borrow().get(&tab).cloned().filter(|u| !u.trim().is_empty());
+                // The page the tab was on when closed, not the address first typed.
+                #[cfg(target_os = "macos")]
+                let live = self.webviews.get(&tab).and_then(|wv| wv.current_url());
+                #[cfg(not(target_os = "macos"))]
+                let live: Option<String> = None;
+                let closed_url = live.or_else(|| self.web_urls.borrow().get(&tab).cloned()).filter(|u| !u.trim().is_empty());
                 if let Some(url) = closed_url {
                     let stack = self.web_closed.entry(pane.clone()).or_default();
                     stack.push((i, url));
@@ -5454,8 +5884,12 @@ impl AppWindow {
                     let neighbor = self.web_tabs.get(&pane)
                         .and_then(|l| l.get(i).or_else(|| l.last()).cloned());
                     if let Some(n) = neighbor {
-                        self.web_active.insert(pane, n);
+                        self.web_active.insert(pane.clone(), n);
                     }
+                }
+                // The closed tab's page held the keyboard: keep it in the browser.
+                if had_focus {
+                    self.web_focus_page = Some(self.web_active.get(&pane).cloned().unwrap_or(pane));
                 }
                 cx.notify();
             }
@@ -7315,10 +7749,15 @@ impl AppWindow {
         let copy_u = effective.to_string();
         let (zreload, hrid) = (id.to_string(), id.to_string());
         let (fid, sid, clid, aid) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        #[cfg(not(target_os = "macos"))]
+        let _ = (&hrid, &sid, &clid);
 
         // Zoom stepper: one row with − / percentage / + / reset, à la Orca. The
         // steppers keep the menu open so the page can be zoomed in place.
+        #[cfg(target_os = "macos")]
         let cur_zoom = self.webviews.get(id).map(|wv| wv.zoom()).unwrap_or(1.0);
+        #[cfg(not(target_os = "macos"))]
+        let cur_zoom = 1.0_f64;
         let pct = (cur_zoom * 100.0).round() as i32;
         let zbtn = |key: &str, icon: &str, op: ZoomOp| {
             let zid = id.to_string();
@@ -7441,8 +7880,23 @@ impl AppWindow {
             }))
             .child("Clear browsing data")
             .on_click(cx.listener(move |this, _, _w, cx| {
-                if let Some(wv) = this.webviews.get(&clid) { wv.clear_data(); } this.web_more_menu = None; this.web_more_sub = None; cx.notify();
+                #[cfg(target_os = "macos")]
+                if let Some(wv) = this.webviews.get(&clid) { wv.clear_data(); }
+                this.clear_web_history();
+                this.web_more_menu = None; this.web_more_sub = None; cx.notify();
             }));
+        // Pop-ups opened without a click are refused; this lets one site open them.
+        let popup_host = Some(effective).filter(|_| has_page).and_then(web_host);
+        let popup_row = popup_host.map(|host| {
+            let allowed = self.web_popup_hosts.as_ref().is_some_and(|hosts| hosts.contains(&host));
+            let label = if allowed { format!("Block pop-ups from {host}") } else { format!("Allow pop-ups from {host}") };
+            row("popups", &label, true).on_click(cx.listener(move |this, _, _w, cx| {
+                this.set_web_popups(&host, !allowed);
+                this.web_more_menu = None;
+                this.web_more_sub = None;
+                cx.notify();
+            }))
+        });
         let menu = div().id(SharedString::from(format!("webmore-menu-{id}")))
             .flex().flex_col().min_w(z(224.0)).max_h(z(440.0)).overflow_y_scroll()
             .bg(c("popover")).border_1().border_color(c("border"))
@@ -7455,7 +7909,10 @@ impl AppWindow {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_u.clone())); this.web_more_menu = None; this.web_more_sub = None; cx.notify();
             }))))
             .child(row("shot", "Save screenshot", has_page).when(has_page, |d| d.on_click(cx.listener(move |this, _, w, cx| {
+                #[cfg(target_os = "macos")]
                 let saved = this.webviews.get(&sid).and_then(|wv| wv.screenshot());
+                #[cfg(not(target_os = "macos"))]
+                let saved: Option<std::path::PathBuf> = None;
                 this.web_more_menu = None; this.web_more_sub = None;
                 if let Some(p) = saved {
                     let body = format!("Saving to {}", p.display());
@@ -7475,6 +7932,7 @@ impl AppWindow {
                 this.web_more_sub = None;
                 this.open_web_allow(&aid, window, cx);
             })))
+            .children(popup_row)
             .child(sep())
             .child(row("reload", "Reload", has_page).when(has_page, |d| d.on_click(cx.listener(move |this, _, _w, cx| {
                 this.web_more_menu = None; this.web_more_sub = None; this.web_nav(&zreload, NavAct::Reload, cx); cx.notify();
@@ -7877,6 +8335,93 @@ impl AppWindow {
             .child(col)
     }
 
+    /// What a browser tab shows where herdr cannot draw pages (anywhere but
+    /// macOS): a short explanation and a way to open the address in the system
+    /// browser.
+    #[cfg(not(target_os = "macos"))]
+    fn render_web_unsupported(&self, id: &str, url: &str, cx: &Context<Self>) -> gpui::Div {
+        use settings::z;
+        let target = url.to_string();
+        div()
+            .flex_1().min_w_0().min_h_0().flex().items_center().justify_center()
+            .child(div().w_full().max_w(z(420.0)).min_w_0()
+                .flex().flex_col().items_center().gap(z(8.0))
+                .p(z(12.0)).text_center().whitespace_normal()
+                .child(div().text_size(z(16.0)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c("foreground")).child("Pages can't be shown here yet"))
+                .child(div().w_full().text_size(z(13.0)).text_color(c("muted"))
+                    .child("The browser panel shows pages on macOS only."))
+                .child(div().id(SharedString::from(format!("webunsupported-{id}")))
+                    .mt(z(4.0)).h(z(28.0)).px(z(12.0)).flex().items_center()
+                    .rounded(z(7.0)).cursor_pointer().text_size(z(12.5))
+                    .border_1().border_color(c("border")).text_color(c("foreground"))
+                    .hover(|s| s.bg(c("hover")))
+                    .child("Open in your browser")
+                    .on_click(cx.listener(move |_this, _, _w, cx| cx.open_url(&target)))))
+    }
+
+    /// A page's `alert` / `confirm` / `prompt`, shown in its own tab under the
+    /// toolbar. The page's script waits for the answer; the rest of herdr (other
+    /// browser tabs, terminals) keeps working, unlike with a modal alert.
+    #[cfg(target_os = "macos")]
+    fn render_web_dialog_bar(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::webview::DialogKind;
+        use settings::z;
+        let wv = self.webviews.get(id)?;
+        let (kind, message, _) = wv.dialog()?;
+        let host = wv.current_url().and_then(|u| web_host(&u)).unwrap_or_else(|| "This page".to_owned());
+        let heading = if kind == DialogKind::Auth { "Sign in".to_owned() } else { format!("{host} says") };
+        let message: String = message.chars().take(600).collect();
+        let button = |key: &str, label: &str, ok: bool| {
+            let did = id.to_string();
+            div().id(SharedString::from(format!("webdialog-{id}-{key}")))
+                .flex_none().h(z(26.0)).px(z(12.0)).flex().items_center()
+                .rounded(z(7.0)).cursor_pointer().text_size(z(12.5))
+                .border_1().border_color(c("border"))
+                .when(ok, |d| d.bg(c("accent")).text_color(c("background")).border_color(c("accent")))
+                .when(!ok, |d| d.text_color(c("foreground")).hover(|s| s.bg(c("hover"))))
+                .child(label.to_string())
+                .on_click(cx.listener(move |this, _, _w, cx| this.answer_web_dialog(&did, ok, cx)))
+        };
+        let boxed = |state: &Entity<InputState>| {
+            div().w_full().min_w_0().h(z(28.0)).px(z(10.0)).flex().items_center()
+                .rounded(z(8.0)).bg(c("raised")).border_1().border_color(c("border"))
+                .text_size(z(13.0))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(state)))
+        };
+        let field = self.web_dialog_inputs.get(id).filter(|_| matches!(kind, DialogKind::Prompt | DialogKind::Auth)).map(boxed);
+        let secret = self.web_dialog_secrets.get(id).filter(|_| kind == DialogKind::Auth).map(boxed);
+        Some(div().flex_none().w_full().min_w_0()
+            .flex().flex_col().gap(z(8.0)).px(z(12.0)).py(z(10.0))
+            .bg(c("background")).border_t_1().border_color(c("border"))
+            .child(div().text_size(z(11.5)).text_color(c("dim")).child(heading))
+            .child(div().max_h(z(120.0)).overflow_hidden().text_size(z(13.0)).text_color(c("foreground")).child(message))
+            .children(field)
+            .children(secret)
+            .child(
+                div().flex().items_center().justify_end().gap(z(8.0))
+                    .when(kind != DialogKind::Alert, |d| d.child(button("cancel", "Cancel", false)))
+                    .child(button("ok", if kind == DialogKind::Auth { "Sign in" } else { "OK" }, true)),
+            )
+            .into_any_element())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn render_web_dialog_bar(&self, _id: &str, _cx: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// Whether a tab's page is waiting on a JavaScript dialog.
+    fn web_dialog_open(&self, id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.webviews.get(id).is_some_and(|wv| wv.dialog().is_some());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     fn render_web_find_bar(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
         use settings::z;
         if self.web_find_open.as_deref() != Some(id) {
@@ -7931,6 +8476,7 @@ impl AppWindow {
                         if let Some(wv) = this.webviews.get(&fclose) { wv.find_clear(); }
                         this.web_find_count.remove(&fclose);
                         this.web_find_open = None;
+                        this.web_focus_page = Some(fclose.clone());
                         cx.notify();
                     })),
             )
@@ -7990,6 +8536,13 @@ impl AppWindow {
                 let base = if id == pane { url.clone() } else { String::new() };
                 let effective = self.web_urls.borrow().get(&id).cloned().unwrap_or(base);
                 let has_page = !no_tabs && !effective.trim().is_empty();
+                // Where the page is now (after links and redirects), for the actions
+                // that act on "this page": copy URL, open in the external browser.
+                // `effective` is only the address last asked for.
+                #[cfg(target_os = "macos")]
+                let live_url = self.webviews.get(&id).and_then(|wv| wv.current_url()).unwrap_or_else(|| effective.clone());
+                #[cfg(not(target_os = "macos"))]
+                let live_url = effective.clone();
                 // Back/forward enable from the native view's history; nothing to
                 // navigate on the start screen.
                 #[cfg(target_os = "macos")]
@@ -8039,7 +8592,7 @@ impl AppWindow {
                 // An "open in external browser" affordance that fades in when the
                 // address bar is hovered (right edge of the bar).
                 let addr_group = SharedString::from(format!("web-addr-grp-{id}"));
-                let ext_url = effective.clone();
+                let ext_url = live_url.clone();
                 // A bare icon (no hover chip — it already sits inside the address bar),
                 // the same 16px as the toolbar icons, 8px off the text; the bar's own
                 // right padding mirrors the text's left inset so it sits symmetrically.
@@ -8196,7 +8749,7 @@ impl AppWindow {
                         };
                         cx.notify();
                     }));
-                more_btn = more_btn.children(self.render_web_more_menu(&id, &effective, has_page, cx));
+                more_btn = more_btn.children(self.render_web_more_menu(&id, &live_url, has_page, cx));
                 // The "Allowed sites" manager popover (opened from the ⋯ menu).
                 more_btn = more_btn.children(self.render_web_allow_popover(&id, &effective, cx));
                 // A sheet-tabs-style tab bar: the active tab is the content's color
@@ -8409,8 +8962,15 @@ impl AppWindow {
                     self.render_web_start(&pane, &id, cx)
                 };
 
+                // Pages are drawn by the system's web view, which herdr has on macOS
+                // only: elsewhere say so and offer the system browser, instead of
+                // an empty panel.
+                #[cfg(not(target_os = "macos"))]
+                let body = if has_page { self.render_web_unsupported(&id, &effective, cx) } else { body };
+
                 // The find-in-page bar (below the toolbar) when open for this tab.
                 let find_bar = self.render_web_find_bar(&id, cx);
+                let dialog_bar = self.render_web_dialog_bar(&id, cx);
 
                 // A thin load-progress bar under the toolbar (Chrome-style).
                 #[cfg(target_os = "macos")]
@@ -8500,10 +9060,13 @@ impl AppWindow {
                     .on_action(cx.listener(move |this, _: &WebFindPage, window, cx| {
                         this.open_web_find(&k_find, window, cx);
                     }))
-                    .on_action(cx.listener(move |this, _: &WebEscape, _window, cx| {
+                    .on_action(cx.listener(move |this, _: &WebEscape, window, cx| {
                         // Esc closes the topmost transient UI: find bar, then any open
                         // toolbar menu, then Point mode. Nothing of ours → let it propagate.
-                        if this.web_point_pick.as_ref().is_some_and(|p| p.id == k_esc) {
+                        if this.web_dialog_open(&k_esc) {
+                            // Esc answers a page's dialog the way Cancel does.
+                            this.answer_web_dialog(&k_esc, false, cx);
+                        } else if this.web_point_pick.as_ref().is_some_and(|p| p.id == k_esc) {
                             // The element stays grabbed nowhere — cancel, like Orca's Esc.
                             this.web_point_pick = None;
                             cx.notify();
@@ -8512,6 +9075,7 @@ impl AppWindow {
                             if let Some(wv) = this.webviews.get(&k_esc) { wv.find_clear(); }
                             this.web_find_count.remove(&k_esc);
                             this.web_find_open = None;
+                            this.web_focus_page = Some(k_esc.clone());
                             cx.notify();
                         } else if this.web_more_menu.is_some() || this.web_tab_menu.is_some() || this.web_allow_open.is_some() {
                             this.close_web_menus();
@@ -8520,6 +9084,14 @@ impl AppWindow {
                             this.web_point.remove(&k_esc);
                             #[cfg(target_os = "macos")]
                             if let Some(wv) = this.webviews.get(&k_esc) { wv.set_point_mode(false); }
+                            cx.notify();
+                        } else if this.web_inputs.get(&k_esc).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)) {
+                            // Esc in the address bar gives up the edit: the bar shows
+                            // the page's address again and the page takes the keys.
+                            this.web_sugg_open = None;
+                            this.web_sugg_sel = None;
+                            this.web_addr_typed.remove(&k_esc);
+                            this.web_focus_page = Some(k_esc.clone());
                             cx.notify();
                         } else {
                             cx.propagate();
@@ -8535,7 +9107,8 @@ impl AppWindow {
                             .child(header)
                             // No tabs → no page chrome; the header's "+" opens one.
                             .when(!no_tabs, move |d| d.child(toolbar))
-                            .children(find_bar),
+                            .children(find_bar)
+                            .children(dialog_bar),
                     )
                     .children(progress_bar)
                     .child(body)
@@ -9598,12 +10171,17 @@ impl AppWindow {
             self.nudge_webview_present(cx);
         }
         // Leaving the element picker on over a freshly shown error page would let it
-        // outline the error page itself. Turn it off wherever an error is showing.
+        // outline the error page itself. Turn it off wherever an error is showing,
+        // and in a tab that is no longer the one shown in its browser: nothing can
+        // be picked there, and it would stay armed for whenever the tab comes back.
         if !self.web_point.is_empty() {
             let off: Vec<String> = self
                 .web_point
                 .iter()
-                .filter(|id| self.webviews.get(*id).is_some_and(|wv| wv.is_error_showing()))
+                .filter(|id| {
+                    let shown = self.web_tabs.iter().any(|(pane, tabs)| tabs.contains(*id) && self.web_active.get(pane) == Some(*id));
+                    !shown || self.webviews.get(*id).is_none_or(|wv| wv.is_error_showing())
+                })
                 .cloned()
                 .collect();
             for id in off {
@@ -9613,12 +10191,31 @@ impl AppWindow {
                 }
             }
         }
+        // Give each page the zoom remembered for its site. The view keeps its zoom
+        // from page to page, so without this one site's zoom follows the tab to
+        // the next site.
+        self.ensure_web_zoom();
+        self.web_popups();
+        for (id, wv) in &self.webviews {
+            let Some(host) = wv.current_url().and_then(|u| web_host(&u)) else { continue };
+            let want = self.web_zoom_by_host.get(&host).copied().unwrap_or(1.0);
+            if (wv.zoom() - want).abs() > 0.005 {
+                wv.set_zoom(want);
+            }
+            // Likewise the sites allowed to open windows without a click.
+            wv.set_popups_allowed(!self.web_restored.contains(id) && self.web_popup_hosts.as_ref().is_some_and(|hosts| hosts.contains(&host)));
+        }
         // Reflect each page's real URL (link clicks, redirects, Back/Forward) in
         // the address *bar only* — never in `web_urls`, which is the intended URL
         // that drives loading. Skip panes whose bar the person is editing.
         let ids: Vec<String> = self.webviews.keys().cloned().collect();
         for id in &ids {
-            let Some(cur) = self.webviews.get(id).and_then(|wv| wv.current_url()) else { continue };
+            // A tab whose address could not be loaded at all has no page URL: keep
+            // showing what was asked for, so it can be seen and corrected.
+            let Some(cur) = self.webviews.get(id).and_then(|wv| {
+                wv.current_url().or_else(|| wv.is_error_showing().then(|| self.web_urls.borrow().get(id).cloned()).flatten())
+            }) else { continue };
+            let cur = web_address_text(&cur);
             let Some(state) = self.web_inputs.get(id) else { continue };
             if state.read(cx).focus_handle(cx).is_focused(window) {
                 continue;
@@ -9633,7 +10230,8 @@ impl AppWindow {
         self.ensure_web_history();
         let visits: Vec<(String, String, String)> = ids.iter().filter_map(|id| {
             let wv = self.webviews.get(id)?;
-            if wv.is_loading() {
+            // A page that failed to load was not visited: keep it out of history.
+            if wv.is_loading() || wv.is_error_showing() {
                 return None;
             }
             let url = wv.current_url()?;
@@ -9643,6 +10241,19 @@ impl AppWindow {
             Some((id.clone(), url, wv.title().unwrap_or_default()))
         }).collect();
         for (id, url, title) in visits {
+            // A new page under an open find bar: search it for the same words, so the
+            // bar doesn't keep showing the previous page's match count.
+            if self.web_find_open.as_deref() == Some(id.as_str()) {
+                let q = self.web_find_inputs.get(&id).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                self.web_find_count.remove(&id);
+                if !q.is_empty()
+                    && let Some(wv) = self.webviews.get(&id)
+                {
+                    wv.find_from_start(&q);
+                }
+            } else {
+                self.web_find_count.remove(&id);
+            }
             self.web_history_seen.insert(id, url.clone());
             self.record_history(&url, &title);
         }
@@ -9670,7 +10281,10 @@ impl Render for AppWindow {
         // positions/shows each WebView via its NativeView element.
         self.ensure_webviews(window, cx);
         self.ensure_web_inputs(window, cx);
-        self.sync_web_tab_scroll();
+        if let Some(tab) = self.web_focus_page.take() {
+            self.focus_web_page(&tab, window, cx);
+        }
+        self.sync_web_tab_scroll(window, cx);
         #[cfg(target_os = "macos")]
         self.drain_web_point(window, cx);
         // A terminal the person clicked into becomes the focused pane.
@@ -9889,6 +10503,47 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_address_bar_shows_escaped_text_as_text() {
+        use super::web_address_text as show;
+        assert_eq!(show("https://ko.wikipedia.org/wiki/%EC%84%9C%EC%9A%B8"), "https://ko.wikipedia.org/wiki/서울");
+        assert_eq!(show("https://a.test/?q=caf%C3%A9%20au%20lait"), "https://a.test/?q=café%20au%20lait");
+        // Escaped ASCII and bytes that are not text stay as they are.
+        assert_eq!(show("https://a.test/a%2Fb?x=%FF%FE&y=100%"), "https://a.test/a%2Fb?x=%FF%FE&y=100%");
+        assert_eq!(show("https://a.test/서울"), "https://a.test/서울");
+    }
+
+    #[test]
+    fn a_typed_address_gets_the_scheme_its_host_speaks() {
+        use super::web_address;
+        // Dev servers on this machine or network are plain http.
+        for (typed, url) in [
+            ("localhost:3000", "http://localhost:3000"),
+            ("LOCALHOST/docs", "http://LOCALHOST/docs"),
+            ("app.localhost:5173/a?b=1", "http://app.localhost:5173/a?b=1"),
+            ("127.0.0.1:8765/a.html", "http://127.0.0.1:8765/a.html"),
+            ("192.168.0.10", "http://192.168.0.10"),
+            ("10.0.0.2:8080", "http://10.0.0.2:8080"),
+            // Public hosts and addresses stay on https.
+            ("example.com", "https://example.com"),
+            ("8.8.8.8", "https://8.8.8.8"),
+            // An explicit scheme is kept as typed.
+            ("https://localhost:3000", "https://localhost:3000"),
+            ("http://example.com", "http://example.com"),
+        ] {
+            assert_eq!(web_address(typed), url, "{typed}");
+        }
+        // Not an address: searched for.
+        assert!(web_address("localhost is down").starts_with("https://www.google.com/search?q="));
+        assert!(web_address("cats").starts_with("https://www.google.com/search?q="));
+        // A port that isn't a number can't be loaded: not an address.
+        assert!(web_address("localhost:port").starts_with("https://www.google.com/search?q="));
+        assert!(web_address("example.com:abc/x").starts_with("https://www.google.com/search?q="));
+        // The address bar's completion implies the scheme and a leading www.
+        assert_eq!(super::web_bare_url("http://localhost:3000/a"), "localhost:3000/a");
+        assert_eq!(super::web_bare_url("https://www.example.com/"), "example.com/");
+    }
+
     #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;

@@ -796,7 +796,7 @@ The main ones:
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
 - Browser (macOS only): a full browser pane with an address bar, tabs, history,
-  find, and page zoom. `web.open {url?}` reveals the browser pane and loads a URL
+  find, and page zoom. `web.open {url}` reveals the browser pane and loads a URL in a new browser tab
   (a bare host gets `https://`; without `url`, a person is asked for one,
   Cmd+Shift+B). `web.go {url, id?}` navigates a pane's tab (`id`: a specific tab,
   else the shown pane's active tab; a non-URL becomes a web search).
