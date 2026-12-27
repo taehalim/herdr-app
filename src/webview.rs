@@ -19,7 +19,7 @@ use std::rc::Rc;
 use gpui::{App, NativeView, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{NSAlert, NSOpenPanel, NSSecureTextField, NSTextField};
 use objc2_foundation::{
     NSArray, NSError, NSObject, NSObjectProtocol, NSRect, NSPoint, NSSize, NSString, NSURL,
@@ -56,27 +56,8 @@ fn dirs_downloads() -> std::path::PathBuf {
 const ALERT_OK: isize = 1000;
 const PANEL_OK: isize = 1;
 
-/// A native alert with one OK button (JavaScript `alert`).
-fn run_alert(message: &str) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(message));
-    let _ = alert.addButtonWithTitle(&NSString::from_str("OK"));
-    alert.runModal();
-}
-
-/// A native OK/Cancel alert returning the choice (JavaScript `confirm`).
-fn run_confirm(message: &str) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else { return false };
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(message));
-    let _ = alert.addButtonWithTitle(&NSString::from_str("OK"));
-    let _ = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    alert.runModal() == ALERT_OK
-}
-
-/// A native prompt with a (optionally secure) text field (JavaScript `prompt`,
-/// and username/password entry for auth). `None` on Cancel.
+/// A native prompt with a (optionally secure) text field, for the user name and
+/// password a site asks for. `None` on Cancel.
 fn run_prompt(message: &str, default: &str, secure: bool) -> Option<String> {
     let mtm = MainThreadMarker::new()?;
     let alert = NSAlert::new(mtm);
@@ -182,6 +163,79 @@ type PendingError = Rc<RefCell<Option<(String, isize)>>>;
 /// download's path — drained by the window.
 type PointMsg = Rc<RefCell<Option<String>>>;
 
+/// A window a page asked for (`target=_blank`, `window.open`, ⌘-click).
+pub struct NewWindow {
+    pub url: String,
+    /// The page's own new window, when a script or a link opened it: showing this
+    /// view (instead of loading the address afresh) keeps the two pages connected,
+    /// which sign-in pop-ups rely on. `None` for a ⌘-clicked link.
+    pub view: Option<Parts>,
+}
+type NewWindows = Rc<RefCell<Vec<NewWindow>>>;
+
+/// Which JavaScript dialog a page is waiting on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+}
+
+enum DialogDone {
+    Alert(block2::RcBlock<dyn Fn()>),
+    Confirm(block2::RcBlock<dyn Fn(Bool)>),
+    Prompt(block2::RcBlock<dyn Fn(*mut NSString)>),
+}
+
+/// A page's `alert` / `confirm` / `prompt`, waiting for the person's answer. The
+/// page's script stays paused until `finish` runs; nothing else in the app does.
+struct JsDialog {
+    message: String,
+    default: String,
+    done: Option<DialogDone>,
+}
+
+impl JsDialog {
+    fn kind(&self) -> DialogKind {
+        match self.done {
+            Some(DialogDone::Confirm(_)) => DialogKind::Confirm,
+            Some(DialogDone::Prompt(_)) => DialogKind::Prompt,
+            _ => DialogKind::Alert,
+        }
+    }
+
+    fn finish(&mut self, ok: bool, text: Option<&str>) {
+        match self.done.take() {
+            Some(DialogDone::Alert(done)) => done.call(()),
+            Some(DialogDone::Confirm(done)) => done.call((Bool::new(ok),)),
+            Some(DialogDone::Prompt(done)) => match text.filter(|_| ok) {
+                Some(text) => {
+                    let ns = NSString::from_str(text);
+                    done.call((Retained::as_ptr(&ns) as *mut NSString,));
+                }
+                None => done.call((std::ptr::null_mut(),)),
+            },
+            None => {}
+        }
+    }
+}
+
+// WebKit requires every dialog to be answered: a closed tab answers "cancel".
+impl Drop for JsDialog {
+    fn drop(&mut self) {
+        self.finish(false, None);
+    }
+}
+
+type DialogSlot = Rc<RefCell<Option<JsDialog>>>;
+
+/// When the person last sent the page elsewhere (an address, Back, Reload) and
+/// the new page has not arrived yet. A page being left can't hold the person
+/// with one dialog after another: until the new page arrives its dialogs are
+/// answered "cancel" at once.
+type Leaving = Rc<Cell<Option<std::time::Instant>>>;
+const LEAVING_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct NavDelegateIvars {
     last_load: LastLoad,
     error_for: ErrorFor,
@@ -199,7 +253,14 @@ struct NavDelegateIvars {
     download_msg: PointMsg,
     /// A URL a page asked to open in a new window/tab (`target=_blank`, `window.open`),
     /// drained by the window to open a new browser tab.
-    new_window: PointMsg,
+    new_window: NewWindows,
+    /// Set when the page closed its own window (`window.close()`).
+    closed: Rc<Cell<bool>>,
+    /// The JavaScript dialog the page is waiting on, and whether the window has
+    /// not drawn it yet.
+    dialog: DialogSlot,
+    dialog_fresh: Rc<Cell<bool>>,
+    leaving: Leaving,
     /// A page navigation the allow-list cancelled, drained by the window to toast it.
     blocked: PointMsg,
     /// Whether the "point" picker is active: re-injected after each navigation so
@@ -221,7 +282,13 @@ define_class!(
     unsafe impl WKNavigationDelegate for NavDelegate {
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         fn did_fail_provisional(&self, web_view: &WKWebView, _nav: Option<&WKNavigation>, error: &NSError) {
+            self.ivars().leaving.set(None);
             self.show_error(web_view, error);
+        }
+        // The new page has arrived: its dialogs are the person's to answer again.
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit(&self, _web_view: &WKWebView, _nav: Option<&WKNavigation>) {
+            self.ivars().leaving.set(None);
         }
         #[unsafe(method(webView:didFailNavigation:withError:))]
         fn did_fail(&self, web_view: &WKWebView, _nav: Option<&WKNavigation>, error: &NSError) {
@@ -260,7 +327,7 @@ define_class!(
             if to_new_tab
                 && let Some(url) = unsafe { action.request().URL().and_then(|u| u.absoluteString()) }
             {
-                self.ivars().new_window.replace(Some(url.to_string()));
+                self.ivars().new_window.borrow_mut().push(NewWindow { url: url.to_string(), view: None });
                 handler.call((WKNavigationActionPolicy::Cancel,));
                 return;
             }
@@ -363,32 +430,45 @@ define_class!(
     // SAFETY: selectors/signatures match WKUIDelegate. These give the page the UI it
     // expects: new-window links, JS dialogs, and file pickers.
     unsafe impl WKUIDelegate for NavDelegate {
-        // `target=_blank` / `window.open`: open the URL in a new browser tab instead of
-        // a native window (return nil cancels the native one).
+        // `target=_blank` / `window.open`: the page gets a real new window, shown
+        // as a new browser tab. Returning it (not nil) is what gives the opener its
+        // `window.open` result and the new page its `window.opener`.
         #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
-        fn create_web_view(&self, _web_view: &WKWebView, _config: &WKWebViewConfiguration, action: &WKNavigationAction, _features: &WKWindowFeatures) -> *mut WKWebView {
-            if let Some(url) = unsafe { action.request().URL().and_then(|u| u.absoluteString()) } {
-                self.ivars().new_window.replace(Some(url.to_string()));
+        fn create_web_view(&self, _web_view: &WKWebView, config: &WKWebViewConfiguration, action: &WKNavigationAction, _features: &WKWindowFeatures) -> *mut WKWebView {
+            let url = unsafe { action.request().URL().and_then(|u| u.absoluteString()) }.map(|u| u.to_string()).unwrap_or_default();
+            // A site outside the allow-list gets no window: the window toasts it.
+            if (url.starts_with("http://") || url.starts_with("https://")) && !crate::window::web_host_allowed(&url) {
+                self.ivars().new_window.borrow_mut().push(NewWindow { url, view: None });
+                return std::ptr::null_mut();
             }
-            // Returning nil cancels the native new window; we open our own tab instead.
-            std::ptr::null_mut()
+            let Some(mtm) = MainThreadMarker::new() else { return std::ptr::null_mut() };
+            let parts = Parts::build(mtm, Some(config));
+            if !url.is_empty() {
+                parts.last_load.replace(Some(url.clone()));
+            }
+            let view = Retained::as_ptr(&parts.webview) as *mut WKWebView;
+            self.ivars().new_window.borrow_mut().push(NewWindow { url, view: Some(parts) });
+            view
         }
+        // `window.close()` on a window a script opened: close its tab.
+        #[unsafe(method(webViewDidClose:))]
+        fn did_close(&self, _web_view: &WKWebView) {
+            self.ivars().closed.set(true);
+        }
+        // JavaScript dialogs wait in the tab (the window draws them above the page)
+        // instead of stopping the whole app with a modal alert.
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn js_alert(&self, _web_view: &WKWebView, message: &NSString, _frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn()>) {
-            run_alert(&message.to_string());
-            handler.call(());
+            self.ask(message.to_string(), String::new(), DialogDone::Alert(handler.copy()));
         }
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
         fn js_confirm(&self, _web_view: &WKWebView, message: &NSString, _frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn(Bool)>) {
-            handler.call((Bool::new(run_confirm(&message.to_string())),));
+            self.ask(message.to_string(), String::new(), DialogDone::Confirm(handler.copy()));
         }
         #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
         fn js_prompt(&self, _web_view: &WKWebView, prompt: &NSString, default_text: Option<&NSString>, _frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn(*mut NSString)>) {
-            let def = default_text.map(|s| s.to_string()).unwrap_or_default();
-            match run_prompt(&prompt.to_string(), &def, false) {
-                Some(s) => { let ns = NSString::from_str(&s); handler.call((Retained::as_ptr(&ns) as *mut NSString,)); }
-                None => handler.call((std::ptr::null_mut(),)),
-            }
+            let default = default_text.map(|s| s.to_string()).unwrap_or_default();
+            self.ask(prompt.to_string(), default, DialogDone::Prompt(handler.copy()));
         }
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
         fn open_panel(&self, _web_view: &WKWebView, params: &WKOpenPanelParameters, _frame: &WKFrameInfo, handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
@@ -434,7 +514,8 @@ define_class!(
 );
 
 impl NavDelegate {
-    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, cert_error: ErrorFor, retry: PointMsg, download_msg: PointMsg, new_window: PointMsg, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, cert_error: ErrorFor, retry: PointMsg, download_msg: PointMsg, new_window: NewWindows, closed: Rc<Cell<bool>>, dialog: DialogSlot, dialog_fresh: Rc<Cell<bool>>, leaving: Leaving, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavDelegateIvars {
             last_load,
             error_for,
@@ -444,11 +525,27 @@ impl NavDelegate {
             download_dest: RefCell::new(None),
             download_msg,
             new_window,
+            closed,
+            dialog,
+            dialog_fresh,
+            leaving,
             blocked,
             point_on,
         });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Hold a JavaScript dialog for the window to draw. (Replacing one that was
+    /// never answered cancels it, through its `Drop`.)
+    fn ask(&self, message: String, default: String, done: DialogDone) {
+        if self.ivars().leaving.get().is_some_and(|since| since.elapsed() < LEAVING_FOR) {
+            JsDialog { message, default, done: Some(done) }.finish(false, None);
+            return;
+        }
+        let old = self.ivars().dialog.replace(Some(JsDialog { message, default, done: Some(done) }));
+        drop(old);
+        self.ivars().dialog_fresh.set(true);
     }
 
     /// Note a failed load so `apply_pending_error` can show a "can't be reached"
@@ -493,6 +590,8 @@ struct PointIvars {
     favicon: PointMsg,
     /// The latest `{current,total}` the find JS posted.
     find: PointMsg,
+    /// The address of a pop-up the page tried to open and was refused.
+    popup: PointMsg,
 }
 
 define_class!(
@@ -514,6 +613,7 @@ define_class!(
                 let slot = match name.as_str() {
                     "herdrFavicon" => &self.ivars().favicon,
                     "herdrFind" => &self.ivars().find,
+                    "herdrPopup" => &self.ivars().popup,
                     _ => &self.ivars().point,
                 };
                 slot.replace(Some(s.to_string()));
@@ -523,12 +623,22 @@ define_class!(
 );
 
 impl PointHandler {
-    fn new(mtm: MainThreadMarker, point: PointMsg, favicon: PointMsg, find: PointMsg) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(PointIvars { point, favicon, find });
+    fn new(mtm: MainThreadMarker, point: PointMsg, favicon: PointMsg, find: PointMsg, popup: PointMsg) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PointIvars { point, favicon, find, popup });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
     }
 }
+
+/// Injected at document start: tell herdr when `window.open` was refused (a
+/// pop-up opened without a click), so it can say so and offer to allow the site.
+/// WebKit reports nothing for a refused pop-up; the page only sees `null`.
+const POPUP_JS: &str = r#"(function(){var o=window.open;if(typeof o!=='function'||o.__herdr)return;
+var w=function(){var r=o.apply(this,arguments);
+if(!r){try{window.webkit.messageHandlers.herdrPopup.postMessage(String(arguments[0]||''));}catch(_){}}
+return r;};
+w.__herdr=1;try{w.toString=function(){return o.toString();};}catch(_){}
+window.open=w;})();"#;
 
 /// Injected at document start: clear the tab's favicon as each navigation begins,
 /// so a page whose icon can't be fetched shows the globe rather than keeping the
@@ -847,10 +957,25 @@ fn error_html(host: &str, code: isize) -> String {
 /// Dropping it (when the last clone of its [`NativeView`] element is gone too)
 /// removes the view from the window.
 pub struct WebView {
-    webview: Retained<WKWebView>,
+    parts: Parts,
     /// GPUI's handle to the embedded view: render it as an element to show and
     /// position the page; GPUI owns its frame, visibility, order, and focus.
     native: NativeView,
+}
+
+impl std::ops::Deref for WebView {
+    type Target = Parts;
+    fn deref(&self) -> &Parts {
+        &self.parts
+    }
+}
+
+/// A page and everything that listens to it, before GPUI shows it. A window a
+/// page opens must exist the moment the page asks (inside a WebKit callback,
+/// where there is no GPUI window to attach to), so it waits here until the next
+/// frame turns it into a [`WebView`].
+pub struct Parts {
+    webview: Retained<WKWebView>,
     /// The URL last asked to load, shared with the navigation delegate so its
     /// error page can name the site and offer a retry.
     last_load: LastLoad,
@@ -872,7 +997,17 @@ pub struct WebView {
     /// The latest download lifecycle event (`download_event` JSON), drained by the window.
     download_msg: PointMsg,
     /// A URL a page asked to open in a new window/tab, drained by the window.
-    new_window_msg: PointMsg,
+    new_window_msg: NewWindows,
+    /// Set when the page closed its own window, drained by the window.
+    closed: Rc<Cell<bool>>,
+    /// The JavaScript dialog the page is waiting on.
+    dialog: DialogSlot,
+    dialog_fresh: Rc<Cell<bool>>,
+    leaving: Leaving,
+    /// A pop-up the page tried to open and was refused, drained by the window.
+    popup_msg: PointMsg,
+    /// Whether this page may open windows without a click.
+    popups: Cell<bool>,
     blocked_msg: PointMsg,
     /// Whether the "point" picker is active; shared with the delegate so it re-injects
     /// the picker after each navigation.
@@ -883,42 +1018,36 @@ pub struct WebView {
     _point_handler: Retained<PointHandler>,
 }
 
-impl WebView {
-    /// Create a `WKWebView`, hand it to GPUI as a native view, and load `url`.
-    /// Returns `None` off the main thread or where native views aren't supported.
-    pub fn new(window: &mut Window, cx: &mut App, url: &str) -> Option<Self> {
-        let mtm = MainThreadMarker::new()?;
-
+impl Parts {
+    /// Create a `WKWebView` and its listeners. `opened` is the configuration
+    /// WebKit hands over for a window a page opened: it must be used as given
+    /// (it ties the new page to its opener), except that the new page gets its own
+    /// scripts and message handlers so its favicon, find results and picked
+    /// elements don't land in the opener's tab.
+    fn build(mtm: MainThreadMarker, opened: Option<&WKWebViewConfiguration>) -> Parts {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
-        // SAFETY: main thread; standard WKWebView construction with a viewport
-        // script so pages fit the panel width.
         // The "point" picker, favicon reporter, and finder post through this handler.
         let point_msg: PointMsg = Rc::new(RefCell::new(None));
         let favicon_msg: PointMsg = Rc::new(RefCell::new(None));
         let find_msg: PointMsg = Rc::new(RefCell::new(None));
-        let point_handler = PointHandler::new(mtm, point_msg.clone(), favicon_msg.clone(), find_msg.clone());
+        let popup_msg: PointMsg = Rc::new(RefCell::new(None));
+        let point_handler = PointHandler::new(mtm, point_msg.clone(), favicon_msg.clone(), find_msg.clone(), popup_msg.clone());
+        // SAFETY: main thread; standard WKWebView construction with a viewport
+        // script so pages fit the panel width.
         let webview = unsafe {
-            let config = WKWebViewConfiguration::new(mtm);
-            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm),
-                &NSString::from_str(VIEWPORT_JS),
-                WKUserScriptInjectionTime::AtDocumentStart,
-                false,
-            );
-            let fav_clear = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm),
-                &NSString::from_str(FAVICON_CLEAR_JS),
-                WKUserScriptInjectionTime::AtDocumentStart,
-                true,
-            );
+            let config = match opened {
+                Some(config) => config.retain(),
+                None => WKWebViewConfiguration::new(mtm),
+            };
+            let user_script = |source: &str, time: WKUserScriptInjectionTime, main_frame_only: bool| {
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(source), time, main_frame_only)
+            };
+            let script = user_script(VIEWPORT_JS, WKUserScriptInjectionTime::AtDocumentStart, false);
+            let fav_clear = user_script(FAVICON_CLEAR_JS, WKUserScriptInjectionTime::AtDocumentStart, true);
+            let popup = user_script(POPUP_JS, WKUserScriptInjectionTime::AtDocumentStart, false);
             // The favicon is refreshed in didFinishNavigation (so Back/Forward
             // bfcache restores update it too), not via a document-end user script.
-            let finder = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm),
-                &NSString::from_str(FIND_JS),
-                WKUserScriptInjectionTime::AtDocumentEnd,
-                true,
-            );
+            let finder = user_script(FIND_JS, WKUserScriptInjectionTime::AtDocumentEnd, true);
             // Let pages go full screen (a video's full-screen button does nothing otherwise).
             // (`WKPreferences` isn't in the enabled objc2-web-kit features: send directly.)
             let prefs: Retained<NSObject> = msg_send![&config, preferences];
@@ -927,9 +1056,17 @@ impl WebView {
             // browsers. macOS allows it any time by default, so a page that opens one
             // while loading took the active tab and added another on every restore.
             let _: () = msg_send![&prefs, setJavaScriptCanOpenWindowsAutomatically: false];
-            let ucc = config.userContentController();
+            let ucc = match opened {
+                Some(_) => {
+                    let ucc = WKUserContentController::new(mtm);
+                    config.setUserContentController(&ucc);
+                    ucc
+                }
+                None => config.userContentController(),
+            };
             ucc.addUserScript(&script);
             ucc.addUserScript(&fav_clear);
+            ucc.addUserScript(&popup);
             ucc.addUserScript(&finder);
             let handler = ProtocolObject::from_ref(&*point_handler);
             // The picker runs in herdr's own content world, so only its script can
@@ -937,6 +1074,7 @@ impl WebView {
             ucc.addScriptMessageHandler_contentWorld_name(handler, &WKContentWorld::defaultClientWorld(mtm), &NSString::from_str("herdrPoint"));
             ucc.addScriptMessageHandler_name(handler, &NSString::from_str("herdrFavicon"));
             ucc.addScriptMessageHandler_name(handler, &NSString::from_str("herdrFind"));
+            ucc.addScriptMessageHandler_name(handler, &NSString::from_str("herdrPopup"));
             WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config)
         };
         // Present as desktop Safari, the browser this engine really is, so sites
@@ -951,7 +1089,7 @@ impl WebView {
             webview.setInspectable(true);
         }
         // Replace failed loads with a readable error page (network down, bad
-        // host, etc.). The delegate is retained by `WebView`; the web view holds
+        // host, etc.). The delegate is retained by `Parts`; the web view holds
         // only a weak reference. The same object is the UI delegate (new windows,
         // JS dialogs, file pickers).
         let last_load: LastLoad = Rc::new(RefCell::new(None));
@@ -960,24 +1098,23 @@ impl WebView {
         let cert_error: ErrorFor = Rc::new(RefCell::new(None));
         let retry: PointMsg = Rc::new(RefCell::new(None));
         let download_msg: PointMsg = Rc::new(RefCell::new(None));
-        let new_window_msg: PointMsg = Rc::new(RefCell::new(None));
+        let new_window_msg: NewWindows = Rc::new(RefCell::new(Vec::new()));
+        let closed: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let dialog: DialogSlot = Rc::new(RefCell::new(None));
+        let dialog_fresh: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let leaving: Leaving = Rc::new(Cell::new(None));
         let blocked_msg: PointMsg = Rc::new(RefCell::new(None));
         let point_on: Rc<Cell<bool>> = Rc::new(Cell::new(false));
-        let nav_delegate =
-            NavDelegate::new(mtm, last_load.clone(), error_for.clone(), pending_error.clone(), cert_error.clone(), retry.clone(), download_msg.clone(), new_window_msg.clone(), blocked_msg.clone(), point_on.clone());
+        let nav_delegate = NavDelegate::new(
+            mtm, last_load.clone(), error_for.clone(), pending_error.clone(), cert_error.clone(), retry.clone(), download_msg.clone(),
+            new_window_msg.clone(), closed.clone(), dialog.clone(), dialog_fresh.clone(), leaving.clone(), blocked_msg.clone(), point_on.clone(),
+        );
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
             webview.setUIDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
         }
-        // Hand the view to GPUI. It must have no superview yet; GPUI retains it,
-        // reparents it, and from here on owns its frame, visibility, and order.
-        let ptr = NonNull::new(Retained::as_ptr(&webview) as *mut c_void)?;
-        // SAFETY: `ptr` is a live `NSView` (a `WKWebView`) with no superview.
-        let native = unsafe { NativeView::new(ptr, window, cx).ok()? };
-
-        let view = WebView {
+        Parts {
             webview,
-            native,
             last_load,
             error_for,
             pending_error,
@@ -988,13 +1125,38 @@ impl WebView {
             find_msg,
             download_msg,
             new_window_msg,
+            closed,
+            dialog,
+            dialog_fresh,
+            leaving,
+            popup_msg,
+            popups: Cell::new(false),
             blocked_msg,
             point_on,
             _nav_delegate: nav_delegate,
             _point_handler: point_handler,
-        };
+        }
+    }
+}
+
+impl WebView {
+    /// Create a `WKWebView`, hand it to GPUI as a native view, and load `url`.
+    /// Returns `None` off the main thread or where native views aren't supported.
+    pub fn new(window: &mut Window, cx: &mut App, url: &str) -> Option<Self> {
+        let mtm = MainThreadMarker::new()?;
+        let view = Self::adopt(Parts::build(mtm, None), window, cx)?;
         view.load(url);
         Some(view)
+    }
+
+    /// Show a window a page opened. WebKit loads its address itself.
+    pub fn adopt(parts: Parts, window: &mut Window, cx: &mut App) -> Option<Self> {
+        // Hand the view to GPUI. It must have no superview yet; GPUI retains it,
+        // reparents it, and from here on owns its frame, visibility, and order.
+        let ptr = NonNull::new(Retained::as_ptr(&parts.webview) as *mut c_void)?;
+        // SAFETY: `ptr` is a live `NSView` (a `WKWebView`) with no superview.
+        let native = unsafe { NativeView::new(ptr, window, cx).ok()? };
+        Some(WebView { parts, native })
     }
 
     /// The element that shows and positions the page. Render it where the page
@@ -1040,6 +1202,7 @@ impl WebView {
 
     /// Go back one entry in the page's history (no-op if there is none).
     pub fn back(&self) {
+        self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread; returns None (ignored) when there's no entry.
         unsafe {
@@ -1049,6 +1212,7 @@ impl WebView {
 
     /// Go forward one entry in the page's history (no-op if there is none).
     pub fn forward(&self) {
+        self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread; returns None (ignored) when there's no entry.
         unsafe {
@@ -1058,6 +1222,7 @@ impl WebView {
 
     /// Reload the current page.
     pub fn reload(&self) {
+        self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread.
         unsafe {
@@ -1067,6 +1232,7 @@ impl WebView {
 
     /// Reload the page end-to-end, bypassing the cache (⌘⇧R).
     pub fn hard_reload(&self) {
+        self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread.
         unsafe {
@@ -1167,9 +1333,61 @@ impl WebView {
         self.blocked_msg.borrow_mut().take()
     }
 
-    /// Take a URL a page asked to open in a new window/tab, if any.
-    pub fn take_new_window(&self) -> Option<String> {
-        self.new_window_msg.borrow_mut().take()
+    /// Take the windows a page asked to open, if any.
+    pub fn take_new_windows(&self) -> Vec<NewWindow> {
+        std::mem::take(&mut *self.new_window_msg.borrow_mut())
+    }
+
+    /// Whether the page closed its own window since the last call.
+    pub fn take_closed(&self) -> bool {
+        self.closed.replace(false)
+    }
+
+    /// Take the address of a pop-up the page tried to open and was refused, if any.
+    pub fn take_popup_blocked(&self) -> Option<String> {
+        self.popup_msg.borrow_mut().take()
+    }
+
+    /// Let this page open windows without a click, or not.
+    pub fn set_popups_allowed(&self, on: bool) {
+        if self.popups.replace(on) == on {
+            return;
+        }
+        // SAFETY: main thread; the view's preferences object is live and shared
+        // with the view, so the change applies to the page already loaded.
+        unsafe {
+            let config = self.webview.configuration();
+            let prefs: Retained<NSObject> = msg_send![&config, preferences];
+            let _: () = msg_send![&prefs, setJavaScriptCanOpenWindowsAutomatically: on];
+        }
+    }
+
+    /// The JavaScript dialog the page is waiting on: its kind, message, and (for a
+    /// prompt) the suggested answer.
+    pub fn dialog(&self) -> Option<(DialogKind, String, String)> {
+        self.dialog.borrow().as_ref().map(|d| (d.kind(), d.message.clone(), d.default.clone()))
+    }
+
+    /// Whether a dialog arrived that the window has not noticed yet.
+    pub fn take_dialog_fresh(&self) -> bool {
+        self.dialog_fresh.replace(false)
+    }
+
+    /// The person is sending the page elsewhere. A page waiting on a dialog can't
+    /// navigate, so the dialog is answered "cancel", and so are any more it raises
+    /// before the new page arrives.
+    fn leave(&self) {
+        self.leaving.set(Some(std::time::Instant::now()));
+        self.answer_dialog(false, None);
+    }
+
+    /// Answer the waiting dialog and let the page's script continue.
+    pub fn answer_dialog(&self, ok: bool, text: Option<&str>) {
+        // Out of the slot first: the page may ask again before `finish` returns.
+        let dialog = self.dialog.borrow_mut().take();
+        if let Some(mut dialog) = dialog {
+            dialog.finish(ok, text);
+        }
     }
 
     /// Whether a download is currently in progress.
@@ -1188,7 +1406,10 @@ impl WebView {
             || self.favicon_msg.borrow().is_some()
             || self.find_msg.borrow().is_some()
             || self.download_msg.borrow().is_some()
-            || self.new_window_msg.borrow().is_some()
+            || !self.new_window_msg.borrow().is_empty()
+            || self.closed.get()
+            || self.dialog_fresh.get()
+            || self.popup_msg.borrow().is_some()
             || self.blocked_msg.borrow().is_some()
             || self.retry.borrow().is_some()
     }
@@ -1286,6 +1507,7 @@ impl WebView {
 
     /// Navigate to `url`.
     pub fn load(&self, url: &str) {
+        self.leave();
         *self.last_load.borrow_mut() = Some(url.to_owned());
         self.error_for.replace(None);
         self.pending_error.replace(None);

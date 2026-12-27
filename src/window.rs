@@ -1022,6 +1022,17 @@ pub struct AppWindow {
     web_zoom_by_host: HashMap<String, f64>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     web_zoom_loaded: bool,
+    /// Windows that pages opened, each waiting to become the page of its new tab.
+    #[cfg(target_os = "macos")]
+    web_adopt: HashMap<String, crate::webview::Parts>,
+    /// The text field of a page's `prompt()` dialog, by tab.
+    web_dialog_inputs: HashMap<String, Entity<InputState>>,
+    /// Sites that may open windows without a click (shared `web.popups`), loaded
+    /// on first use.
+    web_popup_hosts: Option<HashSet<String>>,
+    /// Sites already named in a "pop-up blocked" notice since herdr started.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    web_popup_told: HashSet<String>,
     /// Whether the loop that waits for a picked element is running.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     web_point_poll: bool,
@@ -1124,6 +1135,11 @@ impl AppWindow {
             web_point: HashSet::new(),
             web_zoom_by_host: HashMap::new(),
             web_zoom_loaded: false,
+            #[cfg(target_os = "macos")]
+            web_adopt: HashMap::new(),
+            web_dialog_inputs: HashMap::new(),
+            web_popup_hosts: None,
+            web_popup_told: HashSet::new(),
             web_point_poll: false,
             web_point_pick: None,
             web_point_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -4134,6 +4150,41 @@ impl AppWindow {
         }
     }
 
+    /// The sites allowed to open windows without a click, loaded once from shared.json.
+    fn web_popups(&mut self) -> &mut HashSet<String> {
+        self.web_popup_hosts.get_or_insert_with(|| {
+            crate::mods::shared("web.popups")
+                .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Allow or stop pop-ups for a site, and remember the choice.
+    fn set_web_popups(&mut self, host: &str, allow: bool) {
+        let hosts = self.web_popups();
+        if allow {
+            hosts.insert(host.to_owned());
+        } else {
+            hosts.remove(host);
+        }
+        let mut saved: Vec<String> = hosts.iter().cloned().collect();
+        saved.sort();
+        crate::mods::set_shared("web.popups".to_string(), json!(saved));
+    }
+
+    /// Answer the JavaScript dialog a tab's page is waiting on.
+    fn answer_web_dialog(&mut self, id: &str, ok: bool, cx: &mut Context<Self>) {
+        let text = self.web_dialog_inputs.remove(id).map(|input| input.read(cx).value().to_string());
+        #[cfg(target_os = "macos")]
+        if let Some(wv) = self.webviews.get(id) {
+            wv.answer_dialog(ok, text.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (ok, text);
+        self.web_focus_page = Some(id.to_string());
+        cx.notify();
+    }
+
     /// Zoom a tab's page in/out/reset.
     fn web_zoom(&mut self, tab: &str, op: ZoomOp) {
         #[cfg(target_os = "macos")]
@@ -4358,21 +4409,89 @@ impl AppWindow {
             self.web_blocked_toast(&url, window, cx);
         }
         // New-window requests (target=_blank / window.open) → open a new browser tab.
-        let news: Vec<(String, String)> = self
+        let news: Vec<(String, crate::webview::NewWindow)> = self
             .webviews
             .iter()
-            .filter_map(|(id, wv)| wv.take_new_window().map(|u| (id.clone(), u)))
+            .flat_map(|(id, wv)| wv.take_new_windows().into_iter().map(move |new| (id.clone(), new)))
             .collect();
-        for (id, url) in news {
-            if !web_host_allowed(&url) {
-                self.web_blocked_toast(&url, window, cx);
+        for (id, new) in news {
+            if !web_host_allowed(&new.url) {
+                self.web_blocked_toast(&new.url, window, cx);
                 continue;
             }
             let pane = id.split('#').next().unwrap_or(&id).to_string();
             self.run("web.tab.new", json!({ "pane": pane }), window, cx);
-            // Navigate the *new* (now active) tab, not the pane's first tab.
+            // The *new* (now active) tab, not the pane's first tab.
             let active = self.web_active.get(&pane).cloned().unwrap_or_else(|| pane.clone());
-            self.run("web.go", json!({ "id": active, "url": url }), window, cx);
+            match new.view {
+                None => self.run("web.go", json!({ "id": active, "url": new.url }), window, cx),
+                // The page's own window: it is already loading, so the tab takes it
+                // as it is (see `ensure_webviews`) instead of loading the address
+                // again in a page that the opener could not talk to.
+                Some(parts) => {
+                    let url = if new.url.trim().is_empty() { "about:blank".to_owned() } else { new.url };
+                    self.web_urls.borrow_mut().insert(active.clone(), url);
+                    if self.web_focus_addr.as_deref() == Some(active.as_str()) {
+                        self.web_focus_addr = None;
+                    }
+                    self.web_adopt.insert(active, parts);
+                    self.nudge_webview_present(cx);
+                }
+            }
+        }
+        // A window its own page closed (`window.close()`, as sign-in pop-ups do
+        // when they are done) closes its tab.
+        let closed: Vec<String> = self.webviews.iter().filter(|(_, wv)| wv.take_closed()).map(|(id, _)| id.clone()).collect();
+        for tab in closed {
+            let pane = tab.split('#').next().unwrap_or(&tab).to_string();
+            self.run("web.tab.close", json!({ "pane": pane, "tab": tab }), window, cx);
+        }
+        // A pop-up refused because no click asked for it: say so once per site,
+        // and where to allow it.
+        let refused: Vec<String> = self
+            .webviews
+            .values()
+            .filter_map(|wv| wv.take_popup_blocked().and_then(|_| wv.current_url()).and_then(|u| web_host(&u)))
+            .collect();
+        for host in refused {
+            if self.web_popup_told.insert(host.clone()) {
+                let body = format!("{host} tried to open a window. To let it, choose \u{22ef} \u{2192} Allow pop-ups.");
+                self.open_overlay(crate::mods::new_overlay_id(), json!({"kind":"toast","notification":{"title":"Pop-up blocked","body":body,"level":"info"}}), window, cx);
+            }
+        }
+        let webviews = &self.webviews;
+        self.web_dialog_inputs.retain(|id, _| webviews.get(id).is_some_and(|wv| wv.dialog().is_some()));
+        // A page's `prompt()` needs a text field; make it when the dialog arrives
+        // and put the caret in it when its tab is the one showing.
+        let asking: Vec<(String, Option<String>)> = self
+            .webviews
+            .iter()
+            .filter(|(_, wv)| wv.take_dialog_fresh())
+            .map(|(id, wv)| (id.clone(), wv.dialog().filter(|d| d.0 == crate::webview::DialogKind::Prompt).map(|d| d.2)))
+            .collect();
+        for (id, prompt) in asking {
+            self.web_dialog_inputs.remove(&id);
+            if let Some(default) = prompt {
+                let state = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx);
+                    s.set_editor_style(web_input_style());
+                    s.set_value(default, window, cx);
+                    s
+                });
+                let did = id.clone();
+                cx.subscribe_in(&state, window, move |this, _input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.answer_web_dialog(&did, true, cx);
+                    }
+                })
+                .detach();
+                let pane = id.split('#').next().unwrap_or(&id).to_string();
+                if self.web_active.get(&pane).map_or(pane == id, |active| *active == id) {
+                    state.update(cx, |s, cx| { s.focus(window, cx); s.select_all(window, cx); });
+                }
+                self.web_dialog_inputs.insert(id, state);
+            }
+            cx.notify();
         }
         // Point selections, for tabs with the picker active.
         let hits: Vec<(String, String)> = self
@@ -4958,6 +5077,9 @@ impl AppWindow {
     fn drop_web_tab_state(&mut self, tab: &str) {
         #[cfg(target_os = "macos")]
         self.webviews.remove(tab);
+        #[cfg(target_os = "macos")]
+        self.web_adopt.remove(tab);
+        self.web_dialog_inputs.remove(tab);
         self.web_inputs.remove(tab);
         self.web_urls.borrow_mut().remove(tab);
         self.web_favicons.remove(tab);
@@ -5037,10 +5159,16 @@ impl AppWindow {
         self.ensure_web_tabs();
         let mut created = false;
         for (id, url) in self.web_tab_targets() {
-            if !url.trim().is_empty()
-                && !self.webviews.contains_key(&id)
-                && let Some(wv) = crate::webview::WebView::new(window, cx, &url)
-            {
+            if url.trim().is_empty() || self.webviews.contains_key(&id) {
+                continue;
+            }
+            // A tab for a window a page opened shows that window; any other tab
+            // loads its address in a page of its own.
+            let wv = match self.web_adopt.remove(&id) {
+                Some(parts) => crate::webview::WebView::adopt(parts, window, cx),
+                None => crate::webview::WebView::new(window, cx, &url),
+            };
+            if let Some(wv) = wv {
                 // Let the browser shortcuts fire before the native page eats the key.
                 let el = wv.element();
                 el.reserve_action::<WebFocusAddress>();
@@ -7716,6 +7844,18 @@ impl AppWindow {
                 this.clear_web_history();
                 this.web_more_menu = None; this.web_more_sub = None; cx.notify();
             }));
+        // Pop-ups opened without a click are refused; this lets one site open them.
+        let popup_host = Some(effective).filter(|_| has_page).and_then(web_host);
+        let popup_row = popup_host.map(|host| {
+            let allowed = self.web_popup_hosts.as_ref().is_some_and(|hosts| hosts.contains(&host));
+            let label = if allowed { format!("Block pop-ups from {host}") } else { format!("Allow pop-ups from {host}") };
+            row("popups", &label, true).on_click(cx.listener(move |this, _, _w, cx| {
+                this.set_web_popups(&host, !allowed);
+                this.web_more_menu = None;
+                this.web_more_sub = None;
+                cx.notify();
+            }))
+        });
         let menu = div().id(SharedString::from(format!("webmore-menu-{id}")))
             .flex().flex_col().min_w(z(224.0)).max_h(z(440.0)).overflow_y_scroll()
             .bg(c("popover")).border_1().border_color(c("border"))
@@ -7751,6 +7891,7 @@ impl AppWindow {
                 this.web_more_sub = None;
                 this.open_web_allow(&aid, window, cx);
             })))
+            .children(popup_row)
             .child(sep())
             .child(row("reload", "Reload", has_page).when(has_page, |d| d.on_click(cx.listener(move |this, _, _w, cx| {
                 this.web_more_menu = None; this.web_more_sub = None; this.web_nav(&zreload, NavAct::Reload, cx); cx.notify();
@@ -8151,6 +8292,64 @@ impl AppWindow {
             .flex_1().min_h_0().flex().flex_col().items_center().justify_center()
             .overflow_hidden()
             .child(col)
+    }
+
+    /// A page's `alert` / `confirm` / `prompt`, shown in its own tab under the
+    /// toolbar. The page's script waits for the answer; the rest of herdr (other
+    /// browser tabs, terminals) keeps working, unlike with a modal alert.
+    #[cfg(target_os = "macos")]
+    fn render_web_dialog_bar(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::webview::DialogKind;
+        use settings::z;
+        let wv = self.webviews.get(id)?;
+        let (kind, message, _) = wv.dialog()?;
+        let host = wv.current_url().and_then(|u| web_host(&u)).unwrap_or_else(|| "This page".to_owned());
+        let message: String = message.chars().take(600).collect();
+        let button = |key: &str, label: &str, ok: bool| {
+            let did = id.to_string();
+            div().id(SharedString::from(format!("webdialog-{id}-{key}")))
+                .flex_none().h(z(26.0)).px(z(12.0)).flex().items_center()
+                .rounded(z(7.0)).cursor_pointer().text_size(z(12.5))
+                .border_1().border_color(c("border"))
+                .when(ok, |d| d.bg(c("accent")).text_color(c("background")).border_color(c("accent")))
+                .when(!ok, |d| d.text_color(c("foreground")).hover(|s| s.bg(c("hover"))))
+                .child(label.to_string())
+                .on_click(cx.listener(move |this, _, _w, cx| this.answer_web_dialog(&did, ok, cx)))
+        };
+        let field = self.web_dialog_inputs.get(id).filter(|_| kind == DialogKind::Prompt).map(|state| {
+            div().w_full().min_w_0().h(z(28.0)).px(z(10.0)).flex().items_center()
+                .rounded(z(8.0)).bg(c("raised")).border_1().border_color(c("border"))
+                .text_size(z(13.0))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(Input::new(state)))
+        });
+        Some(div().flex_none().w_full().min_w_0()
+            .flex().flex_col().gap(z(8.0)).px(z(12.0)).py(z(10.0))
+            .bg(c("background")).border_t_1().border_color(c("border"))
+            .child(div().text_size(z(11.5)).text_color(c("dim")).child(format!("{host} says")))
+            .child(div().max_h(z(120.0)).overflow_hidden().text_size(z(13.0)).text_color(c("foreground")).child(message))
+            .children(field)
+            .child(
+                div().flex().items_center().justify_end().gap(z(8.0))
+                    .when(kind != DialogKind::Alert, |d| d.child(button("cancel", "Cancel", false)))
+                    .child(button("ok", "OK", true)),
+            )
+            .into_any_element())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn render_web_dialog_bar(&self, _id: &str, _cx: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// Whether a tab's page is waiting on a JavaScript dialog.
+    fn web_dialog_open(&self, id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.webviews.get(id).is_some_and(|wv| wv.dialog().is_some());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+            false
+        }
     }
 
     fn render_web_find_bar(&self, id: &str, cx: &Context<Self>) -> Option<AnyElement> {
@@ -8695,6 +8894,7 @@ impl AppWindow {
 
                 // The find-in-page bar (below the toolbar) when open for this tab.
                 let find_bar = self.render_web_find_bar(&id, cx);
+                let dialog_bar = self.render_web_dialog_bar(&id, cx);
 
                 // A thin load-progress bar under the toolbar (Chrome-style).
                 #[cfg(target_os = "macos")]
@@ -8787,7 +8987,10 @@ impl AppWindow {
                     .on_action(cx.listener(move |this, _: &WebEscape, window, cx| {
                         // Esc closes the topmost transient UI: find bar, then any open
                         // toolbar menu, then Point mode. Nothing of ours → let it propagate.
-                        if this.web_point_pick.as_ref().is_some_and(|p| p.id == k_esc) {
+                        if this.web_dialog_open(&k_esc) {
+                            // Esc answers a page's dialog the way Cancel does.
+                            this.answer_web_dialog(&k_esc, false, cx);
+                        } else if this.web_point_pick.as_ref().is_some_and(|p| p.id == k_esc) {
                             // The element stays grabbed nowhere — cancel, like Orca's Esc.
                             this.web_point_pick = None;
                             cx.notify();
@@ -8828,7 +9031,8 @@ impl AppWindow {
                             .child(header)
                             // No tabs → no page chrome; the header's "+" opens one.
                             .when(!no_tabs, move |d| d.child(toolbar))
-                            .children(find_bar),
+                            .children(find_bar)
+                            .children(dialog_bar),
                     )
                     .children(progress_bar)
                     .child(body)
@@ -9915,12 +10119,15 @@ impl AppWindow {
         // from page to page, so without this one site's zoom follows the tab to
         // the next site.
         self.ensure_web_zoom();
+        self.web_popups();
         for wv in self.webviews.values() {
             let Some(host) = wv.current_url().and_then(|u| web_host(&u)) else { continue };
             let want = self.web_zoom_by_host.get(&host).copied().unwrap_or(1.0);
             if (wv.zoom() - want).abs() > 0.005 {
                 wv.set_zoom(want);
             }
+            // Likewise the sites allowed to open windows without a click.
+            wv.set_popups_allowed(self.web_popup_hosts.as_ref().is_some_and(|hosts| hosts.contains(&host)));
         }
         // Reflect each page's real URL (link clicks, redirects, Back/Forward) in
         // the address *bar only* — never in `web_urls`, which is the intended URL
