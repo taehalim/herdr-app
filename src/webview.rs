@@ -20,7 +20,7 @@ use gpui::{App, NativeView, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSAlert, NSOpenPanel, NSSecureTextField, NSTextField};
+use objc2_app_kit::NSOpenPanel;
 use objc2_foundation::{
     NSArray, NSError, NSObject, NSObjectProtocol, NSRect, NSPoint, NSSize, NSString, NSURL,
     NSURLAuthenticationChallenge, NSURLAuthenticationMethodHTTPBasic,
@@ -52,33 +52,8 @@ fn dirs_downloads() -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// The NSAlert first-button response (OK); the open panel's OK is `1`.
-const ALERT_OK: isize = 1000;
+/// The open panel's OK response.
 const PANEL_OK: isize = 1;
-
-/// A native prompt with a (optionally secure) text field, for the user name and
-/// password a site asks for. `None` on Cancel.
-fn run_prompt(message: &str, default: &str, secure: bool) -> Option<String> {
-    let mtm = MainThreadMarker::new()?;
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(message));
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0));
-    let field: Retained<NSTextField> = {
-        if secure {
-            Retained::into_super(NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), frame))
-        } else {
-            let f = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
-            if !default.is_empty() {
-                f.setStringValue(&NSString::from_str(default));
-            }
-            f
-        }
-    };
-    alert.setAccessoryView(Some(&field));
-    let _ = alert.addButtonWithTitle(&NSString::from_str("OK"));
-    let _ = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    (alert.runModal() == ALERT_OK).then(|| field.stringValue().to_string())
-}
 
 /// A native open panel for `<input type=file>`. `None` on Cancel.
 fn open_files(multiple: bool) -> Option<Retained<NSArray<NSURL>>> {
@@ -179,16 +154,22 @@ pub enum DialogKind {
     Alert,
     Confirm,
     Prompt,
+    /// The site asks for a user name and password (HTTP authentication).
+    Auth,
 }
+
+type AuthDone = block2::RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>;
 
 enum DialogDone {
     Alert(block2::RcBlock<dyn Fn()>),
     Confirm(block2::RcBlock<dyn Fn(Bool)>),
     Prompt(block2::RcBlock<dyn Fn(*mut NSString)>),
+    Auth(AuthDone),
 }
 
-/// A page's `alert` / `confirm` / `prompt`, waiting for the person's answer. The
-/// page's script stays paused until `finish` runs; nothing else in the app does.
+/// A page's `alert` / `confirm` / `prompt`, or a site's request for a user name
+/// and password, waiting for the person's answer. The page stays paused until
+/// `finish` runs; nothing else in the app does.
 struct JsDialog {
     message: String,
     default: String,
@@ -200,11 +181,13 @@ impl JsDialog {
         match self.done {
             Some(DialogDone::Confirm(_)) => DialogKind::Confirm,
             Some(DialogDone::Prompt(_)) => DialogKind::Prompt,
+            Some(DialogDone::Auth(_)) => DialogKind::Auth,
             _ => DialogKind::Alert,
         }
     }
 
-    fn finish(&mut self, ok: bool, text: Option<&str>) {
+    /// `text` is a prompt's answer or the user name; `secret` is the password.
+    fn finish(&mut self, ok: bool, text: Option<&str>, secret: Option<&str>) {
         match self.done.take() {
             Some(DialogDone::Alert(done)) => done.call(()),
             Some(DialogDone::Confirm(done)) => done.call((Bool::new(ok),)),
@@ -215,6 +198,15 @@ impl JsDialog {
                 }
                 None => done.call((std::ptr::null_mut(),)),
             },
+            Some(DialogDone::Auth(done)) => match text.filter(|_| ok) {
+                Some(user) => {
+                    let cred = NSURLCredential::credentialWithUser_password_persistence(
+                        &NSString::from_str(user), &NSString::from_str(secret.unwrap_or_default()), NSURLCredentialPersistence::ForSession,
+                    );
+                    done.call((NSURLSessionAuthChallengeDisposition::UseCredential, Retained::as_ptr(&cred) as *mut NSURLCredential));
+                }
+                None => done.call((NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge, std::ptr::null_mut())),
+            },
             None => {}
         }
     }
@@ -223,7 +215,7 @@ impl JsDialog {
 // WebKit requires every dialog to be answered: a closed tab answers "cancel".
 impl Drop for JsDialog {
     fn drop(&mut self) {
-        self.finish(false, None);
+        self.finish(false, None, None);
     }
 }
 
@@ -261,6 +253,7 @@ struct NavDelegateIvars {
     dialog: DialogSlot,
     dialog_fresh: Rc<Cell<bool>>,
     leaving: Leaving,
+    blank: Rc<Cell<bool>>,
     /// A page navigation the allow-list cancelled, drained by the window to toast it.
     blocked: PointMsg,
     /// Whether the "point" picker is active: re-injected after each navigation so
@@ -333,14 +326,8 @@ define_class!(
             }
             // The allow-list covers the page's own navigations (links, redirects,
             // scripts), not only addresses typed into the bar.
-            let main_frame_url = unsafe {
-                action
-                    .targetFrame()
-                    .filter(|f| f.isMainFrame())
-                    .and_then(|_| action.request().URL())
-                    .and_then(|u| u.absoluteString())
-                    .map(|u| u.to_string())
-            };
+            let is_main = unsafe { action.targetFrame().is_some_and(|f| f.isMainFrame()) };
+            let main_frame_url = target.clone().filter(|_| is_main);
             if let Some(url) = main_frame_url
                 && (url.starts_with("http://") || url.starts_with("https://"))
                 && !crate::window::web_host_allowed(&url)
@@ -348,6 +335,10 @@ define_class!(
                 self.ivars().blocked.replace(Some(url));
                 handler.call((WKNavigationActionPolicy::Cancel,));
                 return;
+            }
+            // A window opened empty has an address of its own once it goes somewhere.
+            if is_main && target.as_deref().is_some_and(|u| !u.is_empty() && u != "about:blank") {
+                self.ivars().blank.set(false);
             }
             handler.call((WKNavigationActionPolicy::Allow,));
         }
@@ -411,16 +402,20 @@ define_class!(
                     return;
                 }
             }
-            if password_based && challenge.previousFailureCount() == 0 {
-                let host = space.host().to_string();
-                if let (Some(user), Some(pass)) = (run_prompt(&format!("Sign in to {host}"), "", false), run_prompt("Password", "", true)) {
-                    let cred = NSURLCredential::credentialWithUser_password_persistence(
-                        &NSString::from_str(&user), &NSString::from_str(&pass), NSURLCredentialPersistence::ForSession,
-                    );
-                    handler.call((NSURLSessionAuthChallengeDisposition::UseCredential, Retained::as_ptr(&cred) as *mut NSURLCredential));
-                    return;
-                }
-                handler.call((NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge, std::ptr::null_mut()));
+            // The site wants a user name and password: ask in the tab (the window
+            // draws the form above the page), and again after a wrong answer.
+            if password_based {
+                let host = match space.port() {
+                    80 | 443 | 0 => space.host().to_string(),
+                    port => format!("{}:{port}", space.host()),
+                };
+                let user = challenge.proposedCredential().and_then(|c| c.user()).map(|u| u.to_string()).unwrap_or_default();
+                let message = if challenge.previousFailureCount() == 0 {
+                    format!("{host} asks for a user name and password.")
+                } else {
+                    format!("That user name or password was not accepted by {host}.")
+                };
+                self.ask(message, user, DialogDone::Auth(handler.copy()));
                 return;
             }
             handler.call((NSURLSessionAuthChallengeDisposition::PerformDefaultHandling, std::ptr::null_mut()));
@@ -443,7 +438,9 @@ define_class!(
             }
             let Some(mtm) = MainThreadMarker::new() else { return std::ptr::null_mut() };
             let parts = Parts::build(mtm, Some(config));
-            if !url.is_empty() {
+            if url.is_empty() || url == "about:blank" {
+                parts.blank.set(true);
+            } else {
                 parts.last_load.replace(Some(url.clone()));
             }
             let view = Retained::as_ptr(&parts.webview) as *mut WKWebView;
@@ -515,7 +512,7 @@ define_class!(
 
 impl NavDelegate {
     #[allow(clippy::too_many_arguments)]
-    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, cert_error: ErrorFor, retry: PointMsg, download_msg: PointMsg, new_window: NewWindows, closed: Rc<Cell<bool>>, dialog: DialogSlot, dialog_fresh: Rc<Cell<bool>>, leaving: Leaving, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, last_load: LastLoad, error_for: ErrorFor, pending_error: PendingError, cert_error: ErrorFor, retry: PointMsg, download_msg: PointMsg, new_window: NewWindows, closed: Rc<Cell<bool>>, dialog: DialogSlot, dialog_fresh: Rc<Cell<bool>>, leaving: Leaving, blank: Rc<Cell<bool>>, blocked: PointMsg, point_on: Rc<Cell<bool>>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavDelegateIvars {
             last_load,
             error_for,
@@ -529,6 +526,7 @@ impl NavDelegate {
             dialog,
             dialog_fresh,
             leaving,
+            blank,
             blocked,
             point_on,
         });
@@ -539,8 +537,9 @@ impl NavDelegate {
     /// Hold a JavaScript dialog for the window to draw. (Replacing one that was
     /// never answered cancels it, through its `Drop`.)
     fn ask(&self, message: String, default: String, done: DialogDone) {
-        if self.ivars().leaving.get().is_some_and(|since| since.elapsed() < LEAVING_FOR) {
-            JsDialog { message, default, done: Some(done) }.finish(false, None);
+        // (A request to sign in belongs to the page being opened, not the one left.)
+        if !matches!(done, DialogDone::Auth(_)) && self.ivars().leaving.get().is_some_and(|since| since.elapsed() < LEAVING_FOR) {
+            JsDialog { message, default, done: Some(done) }.finish(false, None, None);
             return;
         }
         let old = self.ivars().dialog.replace(Some(JsDialog { message, default, done: Some(done) }));
@@ -675,7 +674,7 @@ img.src=href;
 
 /// Injected at document end: an in-page finder using the CSS Custom Highlight API
 /// (so it highlights without mutating the DOM) that reports `{current,total}` to
-/// the `herdrFind` handler. `window.__herdrFind(query, "next"|"prev"|"clear")`.
+/// the `herdrFind` handler. `window.__herdrFind(query, "next"|"prev"|"start"|"clear")`.
 const FIND_JS: &str = r#"(function(){
 if(window.__herdrFind)return;
 var ranges=[],idx=-1,lastQ=null;
@@ -685,12 +684,26 @@ st.textContent='::highlight(herdr-find){background:#ffd54a;color:#000}::highligh
 function post(){try{window.webkit.messageHandlers.herdrFind.postMessage(JSON.stringify({current:ranges.length?idx+1:0,total:ranges.length}));}catch(_){}}
 function clearHi(){if(window.CSS&&CSS.highlights){CSS.highlights.delete('herdr-find');CSS.highlights.delete('herdr-find-current');}}
 function paint(){if(!(window.CSS&&CSS.highlights))return;clearHi();if(!ranges.length)return;var rest=ranges.slice();var cur=rest.splice(idx,1)[0];if(rest.length)CSS.highlights.set('herdr-find',new Highlight(...rest));if(cur){CSS.highlights.set('herdr-find-current',new Highlight(cur));try{var el=cur.startContainer.parentElement;if(el)el.scrollIntoView({block:'center'});}catch(_){}}}
+// Words are found across inline elements (a link or bold part inside a
+// sentence) but not across blocks, and any run of spaces or line breaks in the
+// page counts as one space: the page's text is gathered block by block with a
+// note of where each character came from.
+var INL={A:1,ABBR:1,B:1,BDI:1,BDO:1,BIG:1,CITE:1,CODE:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,INS:1,KBD:1,LABEL:1,MARK:1,NOBR:1,Q:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRIKE:1,STRONG:1,SUB:1,SUP:1,TIME:1,TT:1,U:1,VAR:1};
+function blockOf(n){var p=n.parentNode;while(p&&p.nodeType===1&&INL[p.nodeName])p=p.parentNode;return p;}
+function scan(q){
+var out=[],ql=q.toLowerCase().replace(/\s+/g,' ');if(!ql)return out;
+var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{acceptNode:function(n){var p=n.parentNode;if(!p)return NodeFilter.FILTER_REJECT;var t=p.nodeName;if(t==='SCRIPT'||t==='STYLE'||t==='NOSCRIPT'||t==='TEXTAREA')return NodeFilter.FILTER_REJECT;return n.nodeValue?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT;}});
+var node,cur=null,chars=[],ns=[],os=[];
+function flush(){if(chars.length>=ql.length){var text=chars.join(''),i=0;while((i=text.indexOf(ql,i))!==-1){var e=i+ql.length-1;try{var r=document.createRange();r.setStart(ns[i],os[i]);r.setEnd(ns[e],os[e]+1);out.push(r);}catch(_){}i+=ql.length;}}chars=[];ns=[];os=[];}
+while(node=w.nextNode()){var b=blockOf(node);if(b!==cur){flush();cur=b;}
+var v=node.nodeValue;for(var k=0;k<v.length;k++){var ch=v.charAt(k);
+if(ch===' '||ch==='\n'||ch==='\t'||ch==='\r'||ch==='\u00a0'||ch==='\f'){if(chars.length&&chars[chars.length-1]===' ')continue;ch=' ';}
+else{var lc=ch.toLowerCase();if(lc.length===1)ch=lc;}
+chars.push(ch);ns.push(node);os.push(k);}}
+flush();return out;}
 window.__herdrFind=function(q,dir){
 if(dir==='clear'||!q){ranges=[];idx=-1;lastQ=null;clearHi();post();return;}
-if(q!==lastQ){lastQ=q;ranges=[];idx=-1;
-var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,{acceptNode:function(n){var p=n.parentNode;if(!p)return NodeFilter.FILTER_REJECT;var t=p.nodeName;if(t==='SCRIPT'||t==='STYLE'||t==='NOSCRIPT')return NodeFilter.FILTER_REJECT;return n.nodeValue&&n.nodeValue.trim()?NodeFilter.FILTER_ACCEPT:NodeFilter.FILTER_REJECT;}});
-var ql=q.toLowerCase(),node;
-while(node=w.nextNode()){var tv=node.nodeValue,tl=tv.toLowerCase(),i=0;while((i=tl.indexOf(ql,i))!==-1){try{var r=document.createRange();r.setStart(node,i);r.setEnd(node,i+q.length);ranges.push(r);}catch(_){}i+=q.length;}}
+if(q!==lastQ){lastQ=q;ranges=scan(q);
 idx=ranges.length?0:-1;
 }else if(dir==='start'){idx=ranges.length?0:-1;}
 else if(ranges.length){idx=(idx+(dir==='prev'?-1:1)+ranges.length)%ranges.length;}
@@ -1004,6 +1017,9 @@ pub struct Parts {
     dialog: DialogSlot,
     dialog_fresh: Rc<Cell<bool>>,
     leaving: Leaving,
+    /// Whether this is a window a page opened empty and filled in itself. WebKit
+    /// reports the opener's address for it, which is not where this page lives.
+    blank: Rc<Cell<bool>>,
     /// A pop-up the page tried to open and was refused, drained by the window.
     popup_msg: PointMsg,
     /// Whether this page may open windows without a click.
@@ -1103,11 +1119,12 @@ impl Parts {
         let dialog: DialogSlot = Rc::new(RefCell::new(None));
         let dialog_fresh: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let leaving: Leaving = Rc::new(Cell::new(None));
+        let blank: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let blocked_msg: PointMsg = Rc::new(RefCell::new(None));
         let point_on: Rc<Cell<bool>> = Rc::new(Cell::new(false));
         let nav_delegate = NavDelegate::new(
             mtm, last_load.clone(), error_for.clone(), pending_error.clone(), cert_error.clone(), retry.clone(), download_msg.clone(),
-            new_window_msg.clone(), closed.clone(), dialog.clone(), dialog_fresh.clone(), leaving.clone(), blocked_msg.clone(), point_on.clone(),
+            new_window_msg.clone(), closed.clone(), dialog.clone(), dialog_fresh.clone(), leaving.clone(), blank.clone(), blocked_msg.clone(), point_on.clone(),
         );
         unsafe {
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*nav_delegate)));
@@ -1129,6 +1146,7 @@ impl Parts {
             dialog,
             dialog_fresh,
             leaving,
+            blank,
             popup_msg,
             popups: Cell::new(false),
             blocked_msg,
@@ -1173,8 +1191,11 @@ impl WebView {
     }
 
     /// The page's current URL (reflecting link clicks and redirects), for the
-    /// address bar. `None` for a blank page.
+    /// address bar. `None` for a blank page, and for a window a page opened empty.
     pub fn current_url(&self) -> Option<String> {
+        if self.blank.get() {
+            return None;
+        }
         // SAFETY: main thread; plain property reads.
         unsafe {
             let url = self.webview.URL()?;
@@ -1186,6 +1207,12 @@ impl WebView {
                 Some(s)
             }
         }
+    }
+
+    /// Whether this is a window a page opened empty and filled in itself: it has
+    /// no address to come back to after a restart.
+    pub fn is_blank_window(&self) -> bool {
+        self.blank.get()
     }
 
     /// Whether there's a history entry to go back to (for a toolbar button).
@@ -1202,6 +1229,9 @@ impl WebView {
 
     /// Go back one entry in the page's history (no-op if there is none).
     pub fn back(&self) {
+        if !self.can_back() {
+            return;
+        }
         self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread; returns None (ignored) when there's no entry.
@@ -1212,6 +1242,9 @@ impl WebView {
 
     /// Go forward one entry in the page's history (no-op if there is none).
     pub fn forward(&self) {
+        if !self.can_forward() {
+            return;
+        }
         self.leave();
         self.error_for.replace(None);
         // SAFETY: main thread; returns None (ignored) when there's no entry.
@@ -1378,15 +1411,16 @@ impl WebView {
     /// before the new page arrives.
     fn leave(&self) {
         self.leaving.set(Some(std::time::Instant::now()));
-        self.answer_dialog(false, None);
+        self.answer_dialog(false, None, None);
     }
 
-    /// Answer the waiting dialog and let the page's script continue.
-    pub fn answer_dialog(&self, ok: bool, text: Option<&str>) {
+    /// Answer the waiting dialog and let the page continue. `text` is a prompt's
+    /// answer or the user name; `secret` is the password.
+    pub fn answer_dialog(&self, ok: bool, text: Option<&str>, secret: Option<&str>) {
         // Out of the slot first: the page may ask again before `finish` returns.
         let dialog = self.dialog.borrow_mut().take();
         if let Some(mut dialog) = dialog {
-            dialog.finish(ok, text);
+            dialog.finish(ok, text, secret);
         }
     }
 
@@ -1508,6 +1542,7 @@ impl WebView {
     /// Navigate to `url`.
     pub fn load(&self, url: &str) {
         self.leave();
+        self.blank.set(false);
         *self.last_load.borrow_mut() = Some(url.to_owned());
         self.error_for.replace(None);
         self.pending_error.replace(None);
